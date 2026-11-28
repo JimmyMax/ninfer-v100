@@ -383,11 +383,6 @@ target_include_directories(ninfer_gguf_expert_cpu_ggml_test PRIVATE
   "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src"
   "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/include"
   "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src/ggml-cpu")
-if(NINFER_GGML_CPU_AVX2)
-  target_compile_definitions(ninfer_gguf_expert_cpu_ggml_test PRIVATE NINFER_GGML_CPU_REQUIRES_AVX2=1)
-else()
-  target_compile_definitions(ninfer_gguf_expert_cpu_ggml_test PRIVATE NINFER_GGML_CPU_REQUIRES_AVX2=0)
-endif()
 
 
 # The vendored ggml CUDA headers' two host helpers: the test links them, so a missing definition is

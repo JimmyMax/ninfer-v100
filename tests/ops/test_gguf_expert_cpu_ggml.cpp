@@ -395,14 +395,13 @@ void check_bf16_quantizers_bit_exact_vs_ref(std::mt19937& rng) {
 } // namespace
 
 int main() {
-    // T-03: on x86_64 builds with matching ISA (AVX+F16C when AVX2=OFF, AVX2+FMA when AVX2=ON),
-    // gguf_ggml_cpu_available() must report true so the test never silently skips.
+    // T-03: on x86_64 builds, ggml kernels dispatch at run time to AVX2+FMA+F16C or AVX+F16C,
+    // so gguf_ggml_cpu_available() must report true on any host supporting either ISA.
 #if defined(__x86_64__) || defined(_M_X64)
-    const bool isa_ok = NINFER_GGML_CPU_REQUIRES_AVX2
-                            ? gguf_cpu_backend_available(GgufCpuBackend::Avx2)
-                            : gguf_cpu_backend_available(GgufCpuBackend::Avx);
+    const bool isa_ok = gguf_cpu_backend_available(GgufCpuBackend::Avx2) ||
+                        gguf_cpu_backend_available(GgufCpuBackend::Avx);
     require(gguf_ggml_cpu_available() == isa_ok,
-            "gguf_ggml_cpu_available() disagreed with host ISA and NINFER_GGML_CPU_AVX2");
+            "gguf_ggml_cpu_available() disagreed with host ISA");
 #endif
     if (!gguf_ggml_cpu_available()) {
         std::cout << "gguf_expert_cpu_ggml: skipped (CPU lacks required instruction set)\n";

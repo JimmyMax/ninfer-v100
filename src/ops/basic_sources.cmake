@@ -134,35 +134,25 @@ target_sources(ninfer_ops PRIVATE
   "${ggml_cpu_dir}/src/ggml-quants.c"
   "${ggml_cpu_dir}/src/ggml-cpu/quants.c"
   "${ggml_cpu_dir}/src/ggml-cpu/quants_host.c")
-if(NINFER_GGML_CPU_AVX2)
-  set(ggml_avx2_def 1)
-else()
-  set(ggml_avx2_def 0)
-endif()
 set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/moe_experts/gguf_expert_cpu_ggml.cpp"
-  PROPERTIES COMPILE_OPTIONS "${ggml_cpu_includes}"
-             COMPILE_DEFINITIONS "NINFER_GGML_CPU_REQUIRES_AVX2=${ggml_avx2_def}")
+  PROPERTIES COMPILE_OPTIONS "${ggml_cpu_includes}")
 set_source_files_properties("${ggml_cpu_dir}/src/ggml-quants.c"
   "${ggml_cpu_dir}/src/ggml-cpu/quants.c"
   "${ggml_cpu_dir}/src/ggml-cpu/quants_host.c"
   PROPERTIES C_STANDARD 11 COMPILE_OPTIONS "${ggml_cpu_includes}")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
-  target_sources(ninfer_ops PRIVATE "${ggml_cpu_dir}/src/ggml-cpu/arch/x86/quants.c")
-  if(NINFER_GGML_CPU_AVX2)
-    if(MSVC)
-      set_source_files_properties("${ggml_cpu_dir}/src/ggml-cpu/arch/x86/quants.c"
-        PROPERTIES C_STANDARD 11 COMPILE_OPTIONS "${ggml_cpu_includes};/arch:AVX2")
-    else()
-      set_source_files_properties("${ggml_cpu_dir}/src/ggml-cpu/arch/x86/quants.c"
-        PROPERTIES C_STANDARD 11 COMPILE_OPTIONS "${ggml_cpu_includes};-mavx2;-mfma;-mf16c")
-    endif()
+  set(ggml_avx_tu  "${CMAKE_CURRENT_LIST_DIR}/moe_experts/ggml_quants_avx.c")
+  set(ggml_avx2_tu "${CMAKE_CURRENT_LIST_DIR}/moe_experts/ggml_quants_avx2.c")
+  target_sources(ninfer_ops PRIVATE "${ggml_avx_tu}" "${ggml_avx2_tu}")
+  if(MSVC)
+    set_source_files_properties("${ggml_avx_tu}"
+      PROPERTIES C_STANDARD 11 COMPILE_OPTIONS "${ggml_cpu_includes};/arch:AVX")
+    set_source_files_properties("${ggml_avx2_tu}"
+      PROPERTIES C_STANDARD 11 COMPILE_OPTIONS "${ggml_cpu_includes};/arch:AVX2")
   else()
-    if(MSVC)
-      set_source_files_properties("${ggml_cpu_dir}/src/ggml-cpu/arch/x86/quants.c"
-        PROPERTIES C_STANDARD 11 COMPILE_OPTIONS "${ggml_cpu_includes};/arch:AVX")
-    else()
-      set_source_files_properties("${ggml_cpu_dir}/src/ggml-cpu/arch/x86/quants.c"
-        PROPERTIES C_STANDARD 11 COMPILE_OPTIONS "${ggml_cpu_includes};-mavx;-mf16c")
-    endif()
+    set_source_files_properties("${ggml_avx_tu}"
+      PROPERTIES C_STANDARD 11 COMPILE_OPTIONS "${ggml_cpu_includes};-mavx;-mf16c;-mssse3;-msse4.1")
+    set_source_files_properties("${ggml_avx2_tu}"
+      PROPERTIES C_STANDARD 11 COMPILE_OPTIONS "${ggml_cpu_includes};-mavx2;-mfma;-mf16c")
   endif()
 endif()

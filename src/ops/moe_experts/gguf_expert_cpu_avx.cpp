@@ -294,6 +294,9 @@ void iq_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, 
         const float* act_scales      = x.scales(0);
         for (int row = row_begin; row < row_end; ++row) {
             const std::uint8_t* r = w.data + std::size_t(row) * w.row_bytes;
+            if (row + 1 < row_end) {
+                _mm_prefetch(reinterpret_cast<const char*>(r + w.row_bytes), _MM_HINT_T0);
+            }
             __m256 acc[4]         = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(),
                                      _mm256_setzero_ps()};
             for (int g = 0; g < groups; ++g) {
@@ -303,6 +306,9 @@ void iq_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, 
                 // them with a scale the row never stored.
                 const int live = slices - 8 * g < 8 ? slices - 8 * g : 8;
                 const std::uint8_t* block = r + std::size_t(g) * bytes;
+                if (g + 1 < groups) {
+                    _mm_prefetch(reinterpret_cast<const char*>(block + bytes), _MM_HINT_T0);
+                }
                 const float d             = half_at(block);
                 std::uint16_t iq4_high    = 0;
                 if constexpr (F == QType::GGUF_IQ4_XS) { std::memcpy(&iq4_high, block + 2, 2); }
@@ -400,8 +406,77 @@ void iq_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, 
     rows_in_lane_order<halves>(w, x, row_begin, row_end, y, y_stride, decode, dot);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void q2_rows_t1(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
+                float* y) {
+    const int slices             = w.k / 32;
+    const int groups             = (slices + 7) / 8;
+    const std::int8_t* act_codes = x.codes(0);
+    const float* act_scales      = x.scales(0);
+    const std::int32_t* act_sums = x.sums(0);
+    const __m128i three          = _mm_set1_epi8(3);
+    for (int row = row_begin; row < row_end; ++row) {
+        const std::uint8_t* r = w.data + std::size_t(row) * w.row_bytes;
+        if (row + 1 < row_end) {
+            _mm_prefetch(reinterpret_cast<const char*>(r + w.row_bytes), _MM_HINT_T0);
+        }
+        __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(),
+                         _mm256_setzero_ps()};
+        for (int g = 0; g < groups; ++g) {
+            const int live = slices - 8 * g < 8 ? slices - 8 * g : 8;
+            alignas(32) float factor0[8];
+            alignas(16) std::int32_t dots_arr[8];
+            const std::int32_t* sums = act_sums + 8 * g;
+            for (int b = 0; b < 4; ++b) {
+                if (2 * b >= live) {
+                    factor0[2 * b] = 0.0F;
+                    factor0[2 * b + 1] = 0.0F;
+                    dots_arr[2 * b] = 0;
+                    dots_arr[2 * b + 1] = 0;
+                    continue;
+                }
+                const std::uint8_t* blk = r + std::size_t(4 * g + b) * 18;
+                const float df          = half_at(blk);
+                factor0[2 * b]          = df;
+                factor0[2 * b + 1]      = (2 * b + 1 < live) ? df : 0.0F;
+                const __m128i q         = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
+                const std::int8_t* a    = act_codes + (4 * g + b) * 64;
+                const __m128i p0 = dot_u8s8_128(_mm_and_si128(q, three),
+                                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(a)));
+                const __m128i p1 = dot_u8s8_128(_mm_and_si128(_mm_srli_epi16(q, 2), three),
+                                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + 16)));
+                const __m128i p2 = dot_u8s8_128(_mm_and_si128(_mm_srli_epi16(q, 4), three),
+                                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + 32)));
+                const __m128i p3 = dot_u8s8_128(_mm_and_si128(_mm_srli_epi16(q, 6), three),
+                                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + 48)));
+                const __m128i s    = _mm_add_epi32(_mm_add_epi32(p0, p2), _mm_add_epi32(p1, p3));
+                const __m128i pair = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+                const __m128i p01  = _mm_shuffle_epi32(pair, _MM_SHUFFLE(2, 0, 2, 0));
+                const __m128i off  = _mm_set_epi32(0, 0,
+                                                   (2 * b + 1 < live) ? sums[2 * b + 1] : 0,
+                                                   sums[2 * b]);
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(dots_arr + 2 * b), _mm_sub_epi32(p01, off));
+            }
+            const __m256 dots  = _mm256_insertf128_ps(
+                _mm256_castps128_ps256(_mm_cvtepi32_ps(_mm_load_si128(reinterpret_cast<const __m128i*>(dots_arr)))),
+                _mm_cvtepi32_ps(_mm_load_si128(reinterpret_cast<const __m128i*>(dots_arr + 4))), 1);
+            const __m256 f0    = _mm256_load_ps(factor0);
+            const __m256 scale = live_floats(act_scales + 8 * g, live);
+            acc[g & 3] = _mm256_add_ps(acc[g & 3], _mm256_mul_ps(_mm256_mul_ps(f0, scale), dots));
+        }
+        y[row] = butterfly8(acc);
+    }
+}
+
 void q2_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
              float* y, std::size_t y_stride) {
+    if (x.tokens() == 1) {
+        q2_rows_t1(w, x, row_begin, row_end, y);
+        return;
+    }
+
     const auto decode = [](const std::uint8_t* row, int g, int live, Group& group) {
         const __m128i three = _mm_set1_epi8(3);
         for (int i = 0; i < 8; ++i) {
@@ -468,6 +543,9 @@ void block32_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_be
         const float* act_scales      = x.scales(0);
         for (int row = row_begin; row < row_end; ++row) {
             const std::uint8_t* r = w.data + std::size_t(row) * w.row_bytes;
+            if (row + 1 < row_end) {
+                _mm_prefetch(reinterpret_cast<const char*>(r + w.row_bytes), _MM_HINT_T0);
+            }
             __m256 acc[4]         = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(),
                                      _mm256_setzero_ps()};
             for (int g = 0; g < groups; ++g) {
@@ -659,9 +737,11 @@ void swiglu_fast_avx(const float* gate, const float* up, std::size_t count, std:
     swiglu_impl<false>(gate, up, count, out);
 }
 
-void prepare_bf16_avx(QType, const std::uint16_t* values, std::size_t stride, int tokens, int k,
+void prepare_bf16_avx(QType format, const std::uint16_t* values, std::size_t stride, int tokens, int k,
                       std::int8_t* all_codes, float* all_scales, std::int32_t* all_sums) {
     const int groups          = k / 32;
+    const bool q2_lanes       = format == QType::GGUF_Q2_0;
+    const __m128i q2_shuf     = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
     const __m128i zero128     = _mm_setzero_si128();
     const __m128i inf_mask    = _mm_set1_epi16(0x7F80);
     const __m128i ones_u8     = _mm_set1_epi8(1);
@@ -744,6 +824,27 @@ void prepare_bf16_avx(QType, const std::uint16_t* values, std::size_t stride, in
             const __m128i s8 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));
             const __m128i s16 = _mm_add_epi32(s8, _mm_shuffle_epi32(s8, _MM_SHUFFLE(2, 3, 0, 1)));
             sums[g] = _mm_cvtsi128_si32(s16);
+        }
+        if (q2_lanes) {
+            // Reorder each 64-byte block into q2_lane_position(j) = (j % 4) * 16 + j / 4.
+            for (int base = 0; base < k; base += 64) {
+                const __m128i b0 = _mm_shuffle_epi8(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + base + 0)), q2_shuf);
+                const __m128i b1 = _mm_shuffle_epi8(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + base + 16)), q2_shuf);
+                const __m128i b2 = _mm_shuffle_epi8(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + base + 32)), q2_shuf);
+                const __m128i b3 = _mm_shuffle_epi8(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + base + 48)), q2_shuf);
+                const __m128i t0 = _mm_unpacklo_epi32(b0, b1);
+                const __m128i t1 = _mm_unpackhi_epi32(b0, b1);
+                const __m128i t2 = _mm_unpacklo_epi32(b2, b3);
+                const __m128i t3 = _mm_unpackhi_epi32(b2, b3);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(codes + base + 0),  _mm_unpacklo_epi64(t0, t2));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(codes + base + 16), _mm_unpackhi_epi64(t0, t2));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(codes + base + 32), _mm_unpacklo_epi64(t1, t3));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(codes + base + 48), _mm_unpackhi_epi64(t1, t3));
+            }
         }
     }
 }

@@ -192,7 +192,19 @@ void run_parallel_ggml(PersistentPool& pool, const GgufCpuMatrix& w, const GgmlC
 int main(int argc, char** argv) {
     int warmup = 3;
     int iters = 15;
-    if (argc > 1) { iters = std::max(1, std::stoi(argv[1])); }
+    std::string backend_filter = "all";
+    for (int a = 1; a < argc; ++a) {
+        const std::string arg = argv[a];
+        if (arg == "--backend" && a + 1 < argc) {
+            backend_filter = argv[++a];
+        } else if (!arg.empty() && arg[0] != '-') {
+            iters = std::max(1, std::stoi(arg));
+        }
+    }
+    const bool run_scalar = backend_filter == "all" || backend_filter == "scalar";
+    const bool run_avx    = backend_filter == "all" || backend_filter == "avx" || backend_filter == "auto";
+    const bool run_avx2   = backend_filter == "all" || backend_filter == "avx2" || backend_filter == "auto";
+    const bool run_ggml   = backend_filter == "all" || backend_filter == "ggml" || backend_filter == "auto";
 
     std::mt19937 rng(20261113);
     std::normal_distribution<float> normal(0.0F, 1.0F);
@@ -214,13 +226,14 @@ int main(int argc, char** argv) {
         {QType::GGUF_Q2_0,   "Q2_0",   2560, 640},
     };
 
-    const bool has_avx = gguf_cpu_backend_available(GgufCpuBackend::Avx);
-    const bool has_avx2 = gguf_cpu_backend_available(GgufCpuBackend::Avx2);
-    const bool has_ggml = gguf_ggml_cpu_available();
+    const bool has_avx = run_avx && gguf_cpu_backend_available(GgufCpuBackend::Avx);
+    const bool has_avx2 = run_avx2 && gguf_cpu_backend_available(GgufCpuBackend::Avx2);
+    const bool has_ggml = run_ggml && gguf_ggml_cpu_available();
 
     PersistentPool pool(8);
 
-    std::cout << "GGUF CPU Expert Benchmark (avx=" << has_avx
+    std::cout << "GGUF CPU Expert Benchmark (backend=" << backend_filter
+              << ", avx=" << has_avx
               << ", avx2=" << has_avx2 << ", ggml=" << has_ggml
               << ", iters=" << iters << ")\n";
     std::cout << std::fixed << std::setprecision(4);
@@ -239,13 +252,22 @@ int main(int argc, char** argv) {
             std::vector<float> y(std::size_t(tokens) * s.rows, 0.0F);
 
             for (int threads : {1, 6, 8}) {
-                const double ms_scalar = measure_median_ms(
-                    [&] { run_parallel_rows(pool, w, act, y.data(), threads, GgufCpuBackend::Scalar); },
-                    warmup, iters);
+                double ms_scalar = 0.0;
+                if (run_scalar) {
+                    ms_scalar = measure_median_ms(
+                        [&] { run_parallel_rows(pool, w, act, y.data(), threads, GgufCpuBackend::Scalar); },
+                        warmup, iters);
+                }
                 double ms_avx = 0.0;
                 if (has_avx) {
                     ms_avx = measure_median_ms(
                         [&] { run_parallel_rows(pool, w, act, y.data(), threads, GgufCpuBackend::Avx); },
+                        warmup, iters);
+                }
+                double ms_avx2 = 0.0;
+                if (has_avx2) {
+                    ms_avx2 = measure_median_ms(
+                        [&] { run_parallel_rows(pool, w, act, y.data(), threads, GgufCpuBackend::Avx2); },
                         warmup, iters);
                 }
                 double ms_ggml = 0.0;
@@ -263,15 +285,28 @@ int main(int argc, char** argv) {
                 }
                 std::cout << std::left << std::setw(7) << s.name
                           << std::setw(10) << (std::to_string(s.rows) + "x" + std::to_string(s.k))
-                          << " T=" << tokens << " thr=" << threads
-                          << " | scalar=" << ms_scalar << " ms";
+                          << " T=" << tokens << " thr=" << threads << " |";
+                if (run_scalar) { std::cout << " scalar=" << ms_scalar << " ms"; }
                 if (has_avx) {
-                    std::cout << " avx=" << ms_avx << " ms (" << std::setprecision(2)
-                              << (ms_scalar / ms_avx) << "x)" << std::setprecision(4);
+                    std::cout << " avx=" << ms_avx << " ms";
+                    if (run_scalar) {
+                        std::cout << " (" << std::setprecision(2) << (ms_scalar / ms_avx) << "x)"
+                                  << std::setprecision(4);
+                    }
+                }
+                if (has_avx2) {
+                    std::cout << " avx2=" << ms_avx2 << " ms";
+                    if (run_scalar) {
+                        std::cout << " (" << std::setprecision(2) << (ms_scalar / ms_avx2) << "x)"
+                                  << std::setprecision(4);
+                    }
                 }
                 if (ms_ggml > 0.0) {
-                    std::cout << " ggml=" << ms_ggml << " ms (" << std::setprecision(2)
-                              << (ms_scalar / ms_ggml) << "x)" << std::setprecision(4);
+                    std::cout << " ggml=" << ms_ggml << " ms";
+                    if (run_scalar) {
+                        std::cout << " (" << std::setprecision(2) << (ms_scalar / ms_ggml) << "x)"
+                                  << std::setprecision(4);
+                    }
                 }
                 std::cout << '\n';
             }

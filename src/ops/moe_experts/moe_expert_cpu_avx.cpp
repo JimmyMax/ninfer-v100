@@ -237,6 +237,13 @@ void quantized_avx(const Weight& weight, const Activations& x, bool a8, float* o
                 const std::size_t record = rec_base + std::size_t(g) * rec_step;
                 const auto* low  = qdata + record * low_stride;
                 const auto* high = (Bits == 5 || Bits == 6) ? (qhigh + record * high_stride) : nullptr;
+                if (g + 1 < groups) {
+                    const std::size_t next_rec = record + rec_step;
+                    _mm_prefetch(reinterpret_cast<const char*>(qdata + next_rec * low_stride), _MM_HINT_T0);
+                    if constexpr (Bits == 5 || Bits == 6) {
+                        _mm_prefetch(reinterpret_cast<const char*>(qhigh + next_rec * high_stride), _MM_HINT_T0);
+                    }
+                }
                 const float scale = half_f16c(weight.scales, scale_base + g);
 
                 __m128i w0, w1, w2, w3;
@@ -298,6 +305,13 @@ void quantized_avx(const Weight& weight, const Activations& x, bool a8, float* o
                 const std::size_t record = rec_base + std::size_t(g) * rec_step;
                 const auto* low  = qdata + record * low_stride;
                 const auto* high = (Bits == 5 || Bits == 6) ? (qhigh + record * high_stride) : nullptr;
+                if (g + 1 < groups) {
+                    const std::size_t next_rec = record + rec_step;
+                    _mm_prefetch(reinterpret_cast<const char*>(qdata + next_rec * low_stride), _MM_HINT_T0);
+                    if constexpr (Bits == 5 || Bits == 6) {
+                        _mm_prefetch(reinterpret_cast<const char*>(qhigh + next_rec * high_stride), _MM_HINT_T0);
+                    }
+                }
                 const float scale = half_f16c(weight.scales, scale_base + g);
 
                 __m128i w0, w1, w2, w3;

@@ -95,11 +95,16 @@ public:
         done_.store(0, std::memory_order_relaxed);
         // A worker claims only when the ticket's generation matches this one.
         size_.store(generation << 32 | count, std::memory_order_release);
-        {
-            std::lock_guard lock(mutex_);
+        if (spinning_.load(std::memory_order_acquire) &&
+            sleepers_.load(std::memory_order_acquire) == 0) {
             ticket_.store(generation << 32, std::memory_order_release);
+        } else {
+            {
+                std::lock_guard lock(mutex_);
+                ticket_.store(generation << 32, std::memory_order_release);
+            }
+            wake_.notify_all();
         }
-        wake_.notify_all();
         drain();
         while (done_.load(std::memory_order_acquire) != count) { spin_hint(); }
         cancelled_a_ = nullptr;
@@ -158,9 +163,11 @@ private:
                 continue;
             }
             std::unique_lock lock(mutex_);
+            sleepers_.fetch_add(1, std::memory_order_acq_rel);
             wake_.wait(lock, [&] {
                 return stop_.load() || spinning_.load() || (ticket_.load() >> 32) != seen;
             });
+            sleepers_.fetch_sub(1, std::memory_order_release);
         }
     }
 
@@ -172,6 +179,7 @@ private:
     std::atomic<std::uint64_t> ticket_{0}; // generation << 32 | next index
     std::atomic<std::uint64_t> size_{0};   // generation << 32 | count
     std::atomic<std::size_t> done_{0};
+    std::atomic<std::uint32_t> sleepers_{0};
     std::atomic<bool> spinning_{false}, stop_{false};
     std::mutex mutex_, failure_mutex_;
     std::condition_variable wake_;

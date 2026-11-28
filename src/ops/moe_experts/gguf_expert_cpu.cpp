@@ -430,7 +430,7 @@ void GgufCpuActivation::prepare_bf16_token(int token, const std::uint16_t* value
         throw std::out_of_range("GGUF CPU activation: token index out of range");
     }
 #if defined(NINFER_CPU_EXPERT_X86)
-    if (cpu_has_avx_f16c() && format_ != QType::GGUF_Q2_0) {
+    if (cpu_has_avx_f16c()) {
         gguf_cpu_detail::prepare_bf16_avx(format_, values, std::size_t(k_), 1, k_,
                                           codes_.data() + std::size_t(token) * k_,
                                           scales_.data() + std::size_t(token) * groups_,
@@ -464,7 +464,7 @@ void GgufCpuActivation::prepare_bf16(QType format, const std::uint16_t* values, 
                                      int tokens) {
     prepare_bf16_start(format, tokens);
 #if defined(NINFER_CPU_EXPERT_X86)
-    if (cpu_has_avx_f16c() && format != QType::GGUF_Q2_0) {
+    if (cpu_has_avx_f16c()) {
         gguf_cpu_detail::prepare_bf16_avx(format, values, stride, tokens, k_, codes_.data(),
                                           scales_.data(), sums_.data());
         std::fill_n(prepared_.begin(), tokens, std::uint8_t(1));

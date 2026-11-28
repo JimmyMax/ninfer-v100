@@ -758,8 +758,8 @@ struct Executor::Impl {
         }
         if (options.hybrid_experts.cpu_ggml && !ops::gguf_ggml_cpu_available()) {
             throw std::invalid_argument(
-                "--expert-cpu-arithmetic ggml: this build's ggml kernels need instructions "
-                "which this CPU lacks; use exact or a build with NINFER_GGML_CPU_AVX2=OFF");
+                "--expert-cpu-arithmetic ggml: requires an x86-64 CPU with AVX + F16C or AVX2 + FMA; "
+                "use --expert-cpu-arithmetic exact");
         }
         plan_segments();
         allocate_ranks();
