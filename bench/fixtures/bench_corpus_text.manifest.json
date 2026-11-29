@@ -1,0 +1,20 @@
+{
+  "artifact_type": "ninfer_bench_corpus",
+  "schema_version": 1,
+  "tokenizer_source": "local_hf",
+  "tokenizer_model_id": "Qwen/Qwen3.6-27B",
+  "add_special_tokens": false,
+  "chat_template": false,
+  "tokens": 64000,
+  "token_count": 64000,
+  "ids_sha256": "4ea080b1d873cb7c8e100678aa18b8db85f7970b8583798ad7dbc3256858942a",
+  "source": "source_text",
+  "source_files": [
+    {
+      "path": "bench/fixtures/ttft/text/long_64k_independent.json",
+      "sha256": "360f235f326a987e5a7347657731cb49315da5fa18c742f9587db4a8fa459572",
+      "note": "document body of long_64k_independent.json (64,420 English prose tokens, no tiling; truncated to 64,000)"
+    }
+  ],
+  "note": "Real English prose (no repetition), for speculative measurements: the builtin_curated_bank corpus is 682 distinct ids and lets a draft head predict it near-perfectly, which inflates acceptance. Prefill and plain decode are corpus-independent; draft acceptance is not."
+}
