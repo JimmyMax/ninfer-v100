@@ -2,246 +2,147 @@
 
 These rules apply to the whole repository.
 
-## Objective and scope
+## What this repository is
 
-Complete the user's explicit deliverable within the applicable product and external contracts.
-Choose a coherent solution with functional and numerical correctness, clear ownership, strong
-architecture, and maximum performance at the requested scope. Do not sacrifice these goals to
-reduce the diff or implementation effort. Evaluate complexity, maintenance cost, and verification
-risk as engineering tradeoffs, not reasons to retain a known inferior design.
+This is the local NInfer line for a **single Tesla V100-PCIE-32GB** (`sm_70`, host GPU 1) with an
+**RTX 4080 SUPER** (`sm_89`, host GPU 0) as the second card it is verified on. The fork carries the
+upstream perf port (`a738ddd6c`) plus the Volta-specific fixes this card needed; the product is
+local serving and benchmarking of the artifacts that exist on this host, not a general-purpose
+engine for every deployment. Upstream (`Neroued/ninfer`) targets `sm_120a`; its route tables and
+published measurements are not authoritative here, and every inherited tuning constant is a
+hypothesis until measured on the card in question.
 
-Before substantial work, identify the deliverable and its completion conditions. Work is relevant
-when it completes that deliverable, preserves an applicable contract, resolves a material
-uncertainty, or checks a realistic regression. A necessary redesign is in scope; unrelated cleanup,
-hardening, compatibility, and benchmark campaigns are not. Address incidental findings when they
-block the outcome or are inseparable from the selected implementation.
+## Model families and artifacts
 
-For analysis or design, deliver the explanation or design. For diagnosis, establish the cause and
-supporting evidence; implement a fix when requested. For implementation, complete the selected
-design across its affected implementations, callers, tests, tools, and active documentation.
+The engine loads four explicit families, each with its own executor and Engine core:
 
-The current product and architecture govern ordinary work. An explicit task may change them;
-update the affected contracts and implementation together instead of treating the current design
-as an immutable prohibition. Skills provide task-specific methods, not additional deliverables or
-approval requirements beyond the user's instructions and the actual execution environment.
+| Family | Source | Notes |
+|---|---|---|
+| Qwen3.5 dense and MoE | `src/models/qwen3_5`, `src/runtime/engine/` | the 27B line, GDN linear attention, MTP and DFlash2 drafters |
+| Qwen3.8-Flash-Next | `src/models/qwen4_exp` | up to eight requests, routed experts in host memory or on disk, n-gram table |
+| Gemma 4 26B-A4B / 31B | `src/models/gemma4` | GGUF blocks kept as stored, MTP assistant, vision tower |
+| Inkling 2 Mini | `src/models/inkling2` | looped-transformer MoE, DSpark drafter, vision |
 
-## Product and architecture
+There is no generic model graph, family base class or runtime weight repacking. Adding a family or
+an architecture is an explicit product change; convert a new checkpoint with an existing family's
+recipe instead.
 
-NInfer is a from-scratch C++/CUDA inference engine for maximum single-GPU performance, with an
-optional layer pipeline across several GPUs on Linux. It implements
-`Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`; official Qwen3.6/3.8 artifacts and user recipes
-use the same architecture, binding and execution path. Native MoE routed experts may reside
-on the GPU, in pinned host memory, or in the artifact's files, brought into whole-layer device
-banks beside an optional persistent device cache (`--expert-residency host|disk`). Router and
-shared experts remain resident; all model arithmetic runs on the GPU, including the MTP MoE.
-Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`,
-`src/models/qwen4_exp`) is a second, explicit family with its own load, executor and Engine core
-(`runtime/engine/qwen4_exp_core`); it shares the Qwen3.5 frontend and Vision tower, runs up to
-eight requests at once (one batched decode step between prompt chunks), and may keep its routed
-experts off the GPU, in pinned host memory with a device cache of the most used
-ones (`--expert-residency host`) or in the artifact's files, read into a device cache as each layer
-routes to them (`--expert-residency disk`). Its n-gram table is stored in the model's artifact or
-in a separate table artifact the model names by digest (`--ngram-table`); it stays in that file,
-read a row at a time, unless `--ngram-residency ram` loads it. A model with PLE requires its table
-unless `--no-ngram-table` overrides that; a qualification layer slice without PLE needs no table.
-Native Qwen MoE and Gemma MoE also support host/disk expert placements, with all expert arithmetic
-on the GPU and whole-layer device banks beside the optional persistent cache.
-Gemma 4 26B-A4B (`Gemma4ForCausalLM`, the text component of `Gemma4ForConditionalGeneration`;
-`src/models/gemma4`, `runtime/engine/gemma4_core`) is a third explicit family converted from
-Google's QAT GGUF (or a mixed-format GGUF of the same model) with its ggml blocks kept as stored.
-It shares the Qwen3.5 frontend (tokenizer, chat template, output channels and Gemma's tool-call
-markup), runs one to eight sequences in prompt chunks of 2048 tokens (narrower where memory is
-short) with an F16 KV cache or any
-`--kv-dtype` format, drafts with the release's multi-token-prediction assistant (the artifact's
-`mtp` component, `--spec mtp`),
-encodes images and video with the release's vision tower (the artifact's `vision` component, from
-its llama.cpp mmproj; resident, streamed from pinned memory, or FP32 on CPU threads), and has no
-pipeline stages.
-Flash-Next's dense and attention arithmetic runs on the GPU. Of a decode or verification call's
-routed experts that the device cache lacks, CPU threads may compute a share from the host copy
-while the GPU copies and runs the rest (hybrid execution, `--expert-dma-share`), including a share
-the engine chooses from measured CPU and bus speeds; develop it where measurements show a gain.
-The CPU's GGUF expert products reproduce the GPU's decode products bit for bit
-(`gguf_expert_cpu`); a change to either side keeps them equal.
-Develop the existing GGUF host-RAM and disk-streaming paths;
-reuse published weights and the published IQ4 table when adding MTP. Disk residency uses the OS
-page cache. An additional application-managed RAM cache of experts is excluded from this delivery
-by the user's decision. Keep the bounded transfer buffers and the device expert cache.
-This line builds for **`sm_86`** (the RTX 30 series; that build also runs the RTX 40 series),
-`sm_89`, `120a` (the RTX 50 series and RTX PRO 6000 Blackwell, CUDA 13.1 or newer) and `sm_75`
-(Turing: the TITAN RTX and RTX 20 series, Turing forms of the sm_80 instructions and Turing shapes
-of the kernels past its 64 KiB of shared memory, `docs/maintainer/build-system.md`), with `sm_80`
-(A100 class: device profiles calibrated, not benchmarked) and `sm_70` (Tesla V100, CUDA 12.x only, its own small-T,
-attention and prompt routes over emulated Ampere warp primitives, built from source); the
-published Docker image carries the `75`, `86` and `120a` builds. It was tuned on the **NVIDIA
-GeForce RTX 3090** (24 GB) first, and each card's kernel routes now come from its measured device
-profile, built in for every card the Profile column of `docs/gpus.md` marks, from the Tesla V100
-to Blackwell. Upstream (`Neroued/ninfer`) targets `sm_120a` on RTX
-5090 with native routes that this line's `120a` build does not compile by default; its schedules,
-route tables and published measurements are not authoritative here -- every route table this fork
-inherited and re-measured on sm_86 turned out to be wrong by 12-41%. Treat an upstream tuning
-constant as a hypothesis until measured on the card in question. Windows builds and their
-toolchain constraints are in `docs/build-windows.md`; this repository has no Windows test host and
-CI does not build Windows.
+`src/models/flint` and `docs/flint.md` describe Recursive's Flint (a 39.8B MoE coding model in a
+llama.cpp GGUF), but only pieces of that family arrived with the Inkling 2 merge: the executor and
+kernel sources, the GGUF documentation and the Qwen3.5 frontend's Flint tool-call parser. The
+headers, the per-directory source list and the Engine core are absent, nothing in the build refers
+to the directory, and there is no Flint artifact on this host, so it does not build or run here. Do
+not count it as a supported family or spend work on it unless the task is to finish that port.
 
-Generation uses one resident model on one GPU, or split into pipeline stages over up to eight
-(`--devices`; each stage owns whole layers with their KV and state, and the head,
-round state and sampling stay on the first device; design in
-`docs/maintainer/pipeline-stages.md`). It runs startup-fixed concurrency of one to eight
-requests, bounded FIFO ingress, no active-request preemption, and one compact decode batch per
-round. Tensor parallelism is not built.
-Generation and offline CausalScoring use the same public `.ninfer` Engine route. Delivered
-capabilities and commands are documented in `README.md`, the product guides, and executable
-`--help`. New mathematical architectures, execution platforms, large-scale/preemptive continuous
-batching, and priority/QoS require an explicit product change. Another training instance or mixture
-of existing representations does not require a checkpoint-specific execution registration.
+Two artifact shapes load in place: native v3 profiles (`nvfp4`, `fp8_e4m3fn_row_bf16`,
+`q4_g64_fp16`/`q5_g64_fp16`/`q6_g64_fp16`/`q8_g32_fp16`, `bf16`, `fp32`, `int32`) and GGUF-derived
+profiles (nineteen `gguf_*` block formats in `gguf_blocks_v1`). `tools/artifact/inspect.py` prints
+configurations, objects and bindings without loading weights. The v3 `.ninfer` file is the only
+product artifact; the CLI, the server and the benchmarks all go through the public Engine.
 
-This is a local, single-owner project with trusted local models, generated artifacts, and
-local workflow. Do not derive requirements from a different deployment or trust model.
+## Builds and cards
 
-Keep these ownership boundaries visible when selecting a design:
+`CMAKE_CUDA_ARCHITECTURES` picks one target per build tree: `70` (this fork's primary card, CUDA
+12.8/12.9 only), `75` (Turing), `86` (default), `89` (the 4080S), `80` (unmeasured compatibility
+target) and `120a` (CUDA 13.1+). The tier macros come from `CMakeLists.txt` (`NINFER_TIER_VOLTA` for
+70, `NINFER_TIER_AMPERE` for 86/89, `NINFER_TIER_BLACKWELL` for 120a); a change that only helps or
+only hurts Volta must be expressed as a tier decision, not a device-wide one. The published image is
+`ghcr.io/jimmymax/ninfer-v100`; local image recipes live in `docker/local/`, including
+`Dockerfile.sm70.local` (build environment) and the release-runner images.
 
-- v3 `.ninfer` is the only C++ product artifact; CLI, serving, and inference benchmarks use the public
-  Engine. NInfer has no Python model-inference route or installed/exported C++ SDK.
-- Core owns physical primitives and raw transfers; artifact owns generic framing and
-  materialization; Ops own closed mathematical and state-transition implementations.
-- Models own fixed mathematics, config interpretation, logical parameter binding, frontend
-  semantics and finite execution composition. Immutable Model data owns selected weights and
-  resources; native Parameters supply the actual operands to planning and Program execution.
-  Program owns mutable state, workspace, context stores and CUDA Graphs. Programs share no mutable
-  state or device allocation.
-- Converter recipes choose sources, formats, packing and per-input activation permissions. The
-  loader validates, uploads and binds the stored representation. Native preparation, resource
-  queries and execution enforce actual Op support; there is no whole-artifact capability registry.
-- Runtime owns common execution contracts and Engine publication policy; product/serving own input
-  acquisition and protocol translation. Model code does not acquire media or own transport.
+## Ownership boundaries
 
-Detailed model/runtime responsibilities and source ownership are defined in
-[Engine architecture](docs/maintainer/engine-architecture.md). Read the relevant boundary before
-changing it. Prefer explicit implementations for supported architectures. Do not introduce generic model
-graphs, family base classes, plugin discovery, string-driven execution, hidden device allocation,
-runtime weight repacking, or placeholders for hypothetical targets without a product requirement.
+- v3 `.ninfer` is the only product artifact; no Python model-inference route or installed C++ SDK.
+- Core owns physical primitives and raw transfers; artifact owns framing and materialization; Ops
+  own closed mathematics; Models own fixed mathematics, config interpretation and execution
+  composition; Program owns mutable state, workspace and CUDA graphs.
+- Converter recipes choose sources, formats, packing and per-input activation permissions; the
+  loader validates, uploads and binds; native preparation enforces actual Op support. There is no
+  whole-artifact capability registry.
+- Runtime owns execution contracts, Engine publication policy and serving protocol translation.
+  Model code never acquires media or owns transport.
 
 ## Change consistency
 
-Project-owned APIs, CLIs, Python tools, fixtures, reports, formats, and documentation do not preserve
-backward compatibility. When replacing behavior, remove superseded aliases, fallbacks, transition
-branches, and their tests within the affected contract. Leave unrelated paths alone.
+Project-owned APIs, CLIs, tools, fixtures, reports and documentation do not preserve backward
+compatibility: replace behavior and remove superseded aliases, fallbacks and their tests in the
+same change. Leave unrelated paths alone. Advertised OpenAI/Anthropic protocol behavior is an
+external contract and changes together with its schema tests and `docs/serving.md`.
 
-Advertised OpenAI and Anthropic protocol behavior is an external contract. Changes update the
-affected schema tests and serving documentation together.
-
-Keep stable requirements in their existing active reference. Temporary plans are useful only for
-active work; remove them when completed or abandoned. Maintain one current authority rather than
-parallel `final`, `v2`, or `new-design` documents.
+Keep one current authority per subject; remove temporary plans when the work lands or is abandoned.
 
 ## Verification and completion
 
-Select evidence to support the changed behavior and material claims. Tests should protect supported
-observable behavior, mathematical or state semantics, and realistic regressions, including plausible
-boundary failures that have not occurred yet. Avoid tests that merely mirror implementation,
-freeze private file/class organization, or increase coverage numbers.
+- Numerical changes state the represented inputs, the independent FP32/FP64 (or exact) oracle, the
+  cast/quantization boundaries and the real model shapes qualified; production routes are qualified
+  against the oracle, not against another kernel. See `docs/maintainer/op-development.md`.
+- Performance claims are measured at the claimed scope: a kernel microbenchmark is not an
+  end-to-end improvement, and a whole-model number is not a kernel result. The 2026-11-26/28
+  attribution work in `docs/v100/regression-sweep-2026-11-25.md` is the template.
+- Kernel-level profiling of the **V100** is not available on this host. The installed `nsys`
+  (2026.3.2) ships CUPTI 13.4, which no longer covers `sm_70`: on this card it reports
+  `Loaded CUPTI library: …/libcupti.so.13.4`, then `No CUDA events collected` and
+  `ActivityFlushAll returned 2: CUPTI_ERROR_INVALID_DEVICE`, so every report ends up with
+  `SKIPPED: … does not contain CUDA kernel data`. The same run on the 4080S captures kernels
+  normally. Pointing `NSYS_CUPTI_LIBRARY_PATH` at the bundled `libcupti.so.12.9` clears the error but
+  keeps only one activity record per run against this driver (580.159.03), so it is not usable for
+  attribution; `ncu` 2025.1 does support `sm_70` but both cards refuse it with `ERR_NVGPUCTRPERM`
+  (performance counters are restricted to admin on this host). Attribute Volta work through code
+  review plus single-variable builds and A/B measurements, and use the 4080S when kernel-level
+  evidence is genuinely required. `scripts/check-cuda-profiling.sh` re-runs all three attempts on
+  both cards in about 30 seconds; run it after a driver, nsys or image change instead of retrying
+  the tools by hand.
+- Report honestly: favorable and unfavorable results, regressions, rejected approaches, failed
+  attempts and unmeasured aspects all belong in the final reply, and comparisons state the
+  baseline, workload, conditions and coverage.
 
-For numerical changes, identify represented public inputs, the independent mathematical oracle,
-semantic cast/quantization/state boundaries, output criteria, and relevant real model shapes. Each
-floating-point Op uses a naive FP32/FP64 oracle; exact transforms/codecs use an exact oracle. Packed
-inputs are independently decoded with their stored scales. Qualify production routes directly
-against that oracle, not another kernel or plausible model output. Private arithmetic need not
-reproduce unfused materializations unless an intermediate is an observable semantic boundary.
-[Op development](docs/maintainer/op-development.md) defines the full qualification contract.
+## Regression testing (mandatory before any engine change is finalized)
 
-Measure performance at the claimed scope. An Op microbenchmark establishes an Op result, not an
-end-to-end improvement. Use whole-inference profiling when an in-scope end-to-end attribution is
-unresolved; use kernel profiling when an identified kernel question can change the decision. Reuse
-applicable evidence and stop collecting once the relevant alternatives can be distinguished.
+Every change that touches kernels, ops, the execution path, scheduling or any `src/` code that
+affects inference passes a **full artifact sweep on both cards** before it is done. The canonical
+set, the modes each artifact runs with, the `--spec` backend per card and the reference numbers are
+in [`docs/v100/regression-set.md`](docs/v100/regression-set.md); record each sweep's rows in a
+per-date document, `docs/v100/regression-sweep-YYYY-MM-DD.md`, in the row format that file defines.
 
-Choose the affected checks, rather than running this table as a checklist:
+1. Build the new binary for both tiers (`70` and `89`).
+2. Stop the production container on the card under test (`ninfer-v100` on GPU 1,
+   `ninfer-4080` on GPU 0); test and production never share a card.
+3. Run every artifact in the set with its recorded flags and mode (`--spec mtp` or `dflash2`,
+   `--nvfp4-native` where the artifact needs it, `--expert-residency host` and the n-gram table for
+   Flash-Next), measuring prefill and decode through the text corpus, not the tiled fixture.
+4. Compare against the reference numbers in `regression-set.md`: a start failure, a wrong probe, or
+   more than about 10% decode loss is a blocking regression and is investigated before acceptance.
+5. Restore the production containers and leave both cards serving.
+6. Write the sweep into the per-date document, including the failures and the measurement gaps.
 
-| Change | Typical evidence |
-|---|---|
-| Documentation | affected links/references and `git diff --check` |
-| C++ runtime/API | affected build targets and behavioral tests |
-| Python tooling | Python 3.11 `py_compile` and affected tests |
-| Artifact framing/binding/conversion | affected contract tests; real artifact when semantics require it |
-| CUDA mathematics | independent oracle at relevant shapes and route boundaries |
-| Memory or lifetime | affected execution; sanitizer for a concrete lifetime question |
-| Performance | measurement at the claimed scope; profiling only for unresolved attribution |
-| Serving | affected schema tests and observable request/stream behavior |
-
-Record the target, relevant hardware/toolchain, workload or command, and summarized result needed
-to interpret a material claim. Hashes, clean worktrees, full command transcripts, raw report
-inventories, and exact probabilistic outputs are not default requirements. Use exact comparison for
-exact outputs, and appropriate numerical or behavioral criteria otherwise. State checks that could
-not run and their implications.
-
-## Reporting and completion
-
-Selective reporting and evidence gaming are prohibited, even when every disclosed
-statement is individually true. For every implementation task:
-
-1. Cover the entire agreed deliverable, its completion status, and all affected or
-   evaluated dimensions: behavior, numerical semantics, interfaces, architecture,
-   performance, resources, and maintenance. Distinguish completed, incomplete, and
-   unverified work; never describe an unmeasured aspect as unchanged.
-
-2. Put favorable and unfavorable findings in the final reply itself, including
-   regressions, costs, rejected approaches, failures subsequently fixed, unresolved
-   issues, and verification gaps. Explain their disposition. Group repetition
-   without hiding distinct problems or exceptions. Small or unexplained adverse
-   results must remain visible; attachments cannot substitute for disclosure.
-
-3. Make comparisons representative and comparable. State the baseline, workload,
-   conditions, metrics, coverage, outcome distribution, worst changes, and exceptions.
-   Distinguish new capability, fallback replacement, and improvement to an optimized
-   implementation. Keep claims within the measured scope; neither a best case nor
-   an average may stand in for the full results.
-
-4. Apply the same evidence standard to gains and regressions. Label uncertainty;
-   do not dismiss slowdowns as noise without evidence. Explain changes to scope,
-   baselines, methods, or acceptance criteria and preserve earlier adverse findings.
-   Never change these choices to manufacture a favorable conclusion.
-
-5. Reuse sufficient evidence. Additional or repeated checks must satisfy required
-   verification, replace invalidated evidence, or resolve a concrete question that
-   could change implementation or acceptance. Once the deliverable and acceptance
-   conditions are satisfied, stop and report. Report review checks existing work
-   and findings; it must not become a new audit, sweep, or reporting-tool project.
-   Disclose remaining uncertainty without silently making it a new requirement.
-   Disclosure does not excuse unmet completion conditions.
-
-## Reference navigation
-
-Read the authority relevant to the current decision; this is not a mandatory reading list.
-
-| Decision | Entry point |
-|---|---|
-| Product capabilities and exact commands | `README.md`, executable `--help`; `docs/cli.md`, `docs/serving.md`, `docs/perplexity.md` |
-| Execution, model/runtime ownership, scheduling, transactions, graphs | `docs/maintainer/engine-architecture.md` |
-| Context resources, checkpoints, replicas; physical KV | `docs/maintainer/resource-scheduling-and-context-cache.md`; `docs/maintainer/paged-kv-cache.md` |
-| Artifact, layout, codec, conversion, or model mathematics | model/artifact references and conversion guide linked from `docs/README.md` |
-| Op contracts, implementation ownership, numerical/performance qualification | `docs/maintainer/op-development.md` |
-| Test/benchmark commands and published performance | `tests/README.md`, `bench/README.md`, `docs/performance.md` |
-| In-tree C++ interface | `include/ninfer/engine.h`, `include/ninfer/types.h` |
-
-[Documentation map](docs/README.md) routes to narrower authorities when needed.
+If a change adds an artifact type, it is added to `regression-set.md` in the same change.
 
 ## Local operations
 
-Use `cmake --build <build-dir> -j` by default. Adjust parallelism when actual resource pressure
-causes failures or interferes with the task, and briefly explain why.
+Host: 36 cores, 188 GB RAM, GPU 0 = RTX 4080 SUPER (power-limited to 240 W, factory 320 W — do not
+compare its absolute rates with other cards' defaults), GPU 1 = Tesla V100-32GB (250 W, the factory
+limit). Model artifacts live in `/mnt/data/dockerdata/llama-cpp/models`; the fixtures and corpora
+live in `bench/fixtures/` inside the repo. `/mnt/data` is root-writable only, so new directories
+there are created through a Docker bind mount.
 
-Use a Python 3.11 interpreter explicitly; the default shell's `python3` may be a different
-version, so check it before relying on it. Build trees, artifacts and profiles live where the host
-keeps them (by convention `build/`, `models/`, `profiles/ncu/`, `profiles/nsys/`,
-`profiles/bench/`); the toolchain is CUDA 12.8 or newer, and 13.1 or newer for `120a`.
-Select model artifacts by explicit path, never glob order, modification time, or unqualified
-“latest”. Source checkpoints and large artifacts are prerequisites; download or regenerate them
-only when that work is in scope. Install or upgrade dependencies only when the task needs it.
+Build trees live under `/mnt/data/ninfer-build-*` and must be mounted at `/build` inside the build
+container (`CMakeCache.txt` records the absolute build directory; mounting the tree elsewhere fails
+configuration). The build image has no `git`, so FetchContent cannot clone: point
+`-DFETCHCONTENT_SOURCE_DIR_CUTLASS=<tree>/_deps/cutlass-src` at an existing checkout. Header changes
+rebuild dozens of translation units and a single `ggml_vec_*.cu` can spend 20–40 minutes in `ptxas`;
+for a one-line experiment, backdate the worktree's files (`find -type f -exec touch -d ...`) or
+reuse an existing build tree instead of paying a full rebuild.
 
-Compilation needs no GPU. Executing CUDA tests, benchmarks or perplexity runs needs a free GPU; GPU
-work runs on rented hosts through `scripts/pods` ([pods](scripts/pods/README.md)).
+Python on this host is 3.10 (`python3`); state that interpreter explicitly rather than assuming
+3.11. Container images for serving have no entrypoint: the command names `ninfer-serve` first and
+the artifact path is positional.
+
+Do not download or regenerate large artifacts unless the task needs it. Select artifacts by explicit
+path, never by glob order or modification time.
 
 ## Commits
 
-Create commits only when requested. Use Conventional Commit subjects with concise lowercase types
-such as `feat`, `fix`, `perf`, `bench`, `test`, `build`, `refactor`, `docs`, or `chore`.
+Create commits only when the user asks. Use Conventional Commit subjects with lowercase types
+(`feat`, `fix`, `perf`, `bench`, `test`, `build`, `refactor`, `docs`, `chore`). `main` is the shared
+branch and is only ever fast-forwarded; push only after an explicit request, and never force-push
+`main`. Work in progress belongs in a worktree or a local branch, not in the shared checkout.

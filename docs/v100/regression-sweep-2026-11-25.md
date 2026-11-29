@@ -9,6 +9,10 @@ Method: each artifact loaded fresh (`--max-context 8192 --kv-dtype int8`), corre
 the engine's request log. OLD = the `ninfer:1.7.2` release binary; PRE = `inkling2` before the
 perf port (sm_89 build); NEW = merged code (sm_70 on V100, sm_86;89 on the 4080S).
 
+The artifact set this document measures, its per-card modes and its reference numbers now live in
+[`regression-set.md`](regression-set.md): every future sweep runs that set and records the
+results here.
+
 ## V100 (sm_70), NEW binary
 
 | # | Artifact | Format family | Correct | Decode |
