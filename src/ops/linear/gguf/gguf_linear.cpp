@@ -327,7 +327,10 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
     const auto* xb       = static_cast<const __nv_bfloat16*>(x.data);
     auto scope           = workspace.scope();
 
-    if (detail::sm70::takes(t)) {
+    // Wide batches on Volta and Turing take the dequantize-and-cuBLAS-FP16 route; narrow decode and
+    // verify batches stay on the integer matrix kernel.
+    if (detail::sm70::takes(t) ||
+        (current_device_turing() && t >= detail::sm70::cublas_min_tokens())) {
         sm70_project(x, products, workspace, stream);
         return;
     }
