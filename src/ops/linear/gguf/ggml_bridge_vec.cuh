@@ -26,6 +26,19 @@ inline constexpr bool kVecStaticK =
     type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XS ||
     type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_Q2_K;
 
+// Whether a wider T's static-K slice loop is fully unrolled. A wider T multiplies the unrolled
+// body's code size by T, and on Volta the expanded loop then loses to one small loop body: the 27B
+// IQ3_S MTP round costs 38.6 ms with the loop against 46.5 ms unrolled, while its plain decode is
+// unchanged (docs/v100/regression-sweep-2026-11-25.md). Ampere keeps the unrolled form because it
+// measures 3% faster per round there (GSQ IQ3_S and Huihui Q4_K_M on an RTX 4080 SUPER). Turing
+// follows the pre-Ampere side by the same code-size mechanism; that is an inference, not a
+// measurement on a Turing card.
+#if defined(NINFER_TIER_AMPERE) || defined(NINFER_TIER_BLACKWELL)
+inline constexpr bool kVecUnrollWideT = true;
+#else
+inline constexpr bool kVecUnrollWideT = false;
+#endif
+
 inline constexpr int kVecWarps = 4;
 
 namespace vec {
@@ -858,10 +871,13 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
                 for (int j = 0; j < T; ++j) { acc[r][j] += D::dot(sl, a[j], d[j], sum[j]); }
             }
         };
-        if constexpr (KS != 0) {
+        // The one-column form is always unrolled; a wider T only is where the tier keeps it.
+        if constexpr (KS != 0 && (T == 1 || kVecUnrollWideT)) {
             static_assert(KS % 1024 == 0);
 #pragma unroll
             for (int it = 0; it < KS / 1024; ++it) { slice(it); }
+        } else if constexpr (KS != 0) {
+            for (int it = 0; lane + 32 * it < slices; ++it) { slice(it); }
         } else if constexpr (kVecSpread<type>) {
             const int full = slices / 32, rem = slices % 32, items = kRows * rem;
             for (int it = 0; it < full; ++it) { slice(it); }
