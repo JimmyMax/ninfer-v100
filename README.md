@@ -83,69 +83,39 @@ n-gram table the model names by digest, passed with `--ngram-table` (IQ4_NL rows
 
 ## Measured performance
 
-`ninfer_bench`, the 1.7.2 sm_70 binary, int8 KV, prefill chunk 2048, greedy, three measured
-repetitions after one warmup, on the V100-32GB. Two prompts: a short 1,024-token one and a long
-27,000-token one (repeated 2,048-token corpus). Prefill is the whole prompt; decode is 512
-generated tokens from a one-token seed, so it is prompt-length-independent here.
+`ninfer_bench`, int8 KV, prefill chunk 2048, greedy, `--repetitions 2 --warmup 1`, on the
+V100-32GB. The corpus is `bench/fixtures/bench_corpus_text.ids` — 64,000 tokens of real
+prose (see its manifest; `bench_corpus.ids` repeats one 2,048-token pattern, so a drafter is
+predicted almost perfectly on it and its acceptance numbers mean nothing). Two prompts:
+1,024 and 7,051 tokens. Prefill is the whole prompt; decode is 512 generated tokens, so it
+is prompt-length-independent.
 
-### Current line (inkling2, 2026-11-25/26)
+### 1.7.2 baseline (`ninfer_bench`, corpus above)
 
-Decode tok/s from the full-artifact sweep on the current `inkling2` binary (the upstream perf port
-plus the Volta gate), 8,192 context, int8 KV, one request per artifact —
-[docs/v100/regression-sweep-2026-11-25.md](docs/v100/regression-sweep-2026-11-25.md):
+| Artifact | File, GiB | Prompt | Prefill | Decode, MTP 4 drafts | Decode, no drafter |
+|---|---|---:|---:|---:|---:|
+| orcarouter `nvfp4` v3 | 21.2 | 1,024 | 1,122 tok/s | 88.4 tok/s (60.2% accepted) | 34.1 tok/s |
+| orcarouter `nvfp4` v3 | 21.2 | 7,051 | 1,123 tok/s | 68.9 tok/s (43.8%) | 33.2 tok/s |
+| Swift-1.5 Q4_K_M | 17.0 | 1,024 | 953 tok/s | 68.5 tok/s (44.1%) | 38.7 tok/s |
+| Swift-1.5 Q4_K_M | 17.0 | 7,051 | 1,022 tok/s | 71.7 tok/s (50.0%) | 37.6 tok/s |
+| GSQ-RCO IQ3_S | 14.0 | 1,024 | 949 tok/s | **104.6 tok/s** (74.8%) | 44.9 tok/s |
+| GSQ-RCO IQ3_S | 14.0 | 7,051 | 1,020 tok/s | 75.3 tok/s (49.0%) | 43.5 tok/s |
 
-| Artifact | Decode, tok/s | Drafter |
-|---|---:|---|
-| Gemma 4 31B (dense) | 47.8 | MTP |
-| Gemma 4 26B-A4B | 161.9 | MTP |
-| GSQ-RCO IQ3_S | 42.4 | MTP |
-| Huihui Q4_K_M | 54.3 | MTP |
-| Inkling 2 Mini | 70.0 | DSpark |
-| Coder390 W4A4 DFlash2 | 65.0 | MTP |
-| swift NVFP4 DFlash2 | 67.1 | MTP |
-| Ternary-Bonsai PTQ1_0 | 69.8 | none |
-| Ternary-Bonsai PQ2_0 + MTP | **93.7** | MTP 2 (46.4% accepted) |
-| Flash-Next IQ3_S (host experts) | 33.6 | none |
+Drafted decode is set by how many drafts survive, and acceptance depends on the prompt: the
+same artifact reads 74.8% on the 1,024-token prompt and 49.0% on the 7,051-token one, so
+GSQ's 104.6 falls to 75.3. Per-round cost is what separates the formats — NVFP4's QPN route
+reads 4-bit blocks directly while the mixed GGUF blocks pay a dequantize pass — but
+acceptance dominates the tok/s column.
 
-All nine artifacts start, probe and decode at or above their pre-merge rates. The sweep is the
-regression gate for this line — mandatory before any engine change is finalized, all artifact
-types, both cards (method and current numbers in
-[docs/v100/regression-sweep-2026-11-25.md](docs/v100/regression-sweep-2026-11-25.md)).
+### Every artifact, same harness
 
-2026-11-27: a V100 GGUF decode regression was found and fixed — the base had enabled the
-fully unrolled static-K vector kernel at T=1 for the 27B shapes, which 1.7.2 deliberately
-restricted to K=5376 (the unrolled bodies thrash the instruction cache when a token
-alternates 8-10 block types). `launch_k` now dispatches the runtime-K kernel at T=1 for
-builds without an Ampere/Blackwell tier: GSQ plain decode 42.5 -> 45.5 tok/s (release
-45.3), Huihui 39.7 -> 40.4 (release 40.5), NVFP4 artifacts bit-for-bit unchanged. The
-remaining spec-mode acceptance drift (GSQ dt2 59.0 vs 69.0, accepted 51.5% vs 57.0%) is
-the base's token-numerics drift, not this regression; it is recorded as a deferred known
-item in the sweep doc.
+The fifteen-artifact table (both binaries, plain and drafted, 1,024 and 7,051 tokens, with
+the acceptance-normalized per-round cost) is in
+[docs/v100/regression-sweep-2026-11-25.md](docs/v100/regression-sweep-2026-11-25.md).
 
-### 1.7.2 baseline (`ninfer_bench`)
-
-| Artifact | File, GiB | Prompt | TTFT | Prefill | Decode, MTP 4 drafts | Decode, no drafter |
-|---|---|---:|---:|---:|---:|---:|
-| orcarouter `nvfp4` v3 | 21.2 | 1,024 | 0.95 s | 1,079 tok/s | **78.1 tok/s** (50.3% accepted) | 34.4 tok/s |
-| orcarouter `nvfp4` v3 | 21.2 | 27,000 | 27.6 s | 980 tok/s | 78.1 tok/s (50.3%) | |
-| Swift-1.5 Q4_K_M | 17.0 | 1,024 | 1.13 s | 907 tok/s | 64.8 tok/s (41.9%) | 38.1 tok/s |
-| Swift-1.5 Q4_K_M | 17.0 | 27,000 | 30.3 s | 891 tok/s | 64.8 tok/s (41.9%) | |
-| GSQ-RCO IQ3_S | 14.0 | 1,024 | 1.13 s | 906 tok/s | 58.7 tok/s (34.9%) | 43.0 tok/s |
-| GSQ-RCO IQ3_S | 14.0 | 27,000 | 30.3 s | 890 tok/s | 58.7 tok/s (34.9%) | |
-
-**Fastest decode the card sustains** — a 7,051-token code-prompt continuation, the
-highest-acceptance workload (`ninfer_bench -pg 7051,512`), same settings otherwise:
-
-| Artifact | MTP 4 decode | No drafter | Speedup | Acceptance | Prefill 7,051 |
-|---|---:|---:|---:|---:|---:|
-| orcarouter `nvfp4` v3 | **108.4 tok/s** | 33.2 tok/s | 3.26× | 84.9% | **1,089 tok/s** |
-| Swift-1.5 Q4_K_M | 104.8 tok/s | 36.8 tok/s | 2.85× | 87.9% | 980 tok/s |
-| GSQ-RCO IQ3_S | 104.5 tok/s | 41.2 tok/s | 2.54× | 86.7% | 980 tok/s |
-
-At 85–88% acceptance the three artifacts are within 3.4–3.7%; the spread is decided by per-round
-format speed (NVFP4's QPN route reads 4-bit blocks directly, the mixed GGUF blocks pay a
-dequantize pass). So the table above's 25% drafter gap is a one-token-seed trajectory, not the
-artifacts' genuine edge. Full record in [docs/performance.md](docs/performance.md).
+The numbers published here before 2026-11-28 (78.1 and 108.4 tok/s, 50.3% and 84.9%) came
+from a workload that is not in this repository and cannot be reproduced from it; the table
+above replaces them with the harness and corpus the tree ships.
 
 ### Coder390 serving matrix (ninfer-serve, temp 0.7)
 
