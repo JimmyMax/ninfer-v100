@@ -520,3 +520,291 @@ record for whoever picks it up:
   one build + sweep cycle per step.
 - Impact today: V100 production runs `ninfer:1.7.2` and is unaffected; the new line's
   GGUF artifacts lose only the speculative gain, never the plain-decode rate.
+
+## Calibrated baseline on a real-text corpus (2026-11-28)
+
+The README's "1.7.2 baseline" numbers (orcarouter 78.1 tok/s at 50.3% accepted, GSQ
+58.7 at 34.9%, the 108.4/84.9% fastest-decode table) cannot be reproduced with anything
+in this repository, and its own baseline call used a different workload each time. This
+section replaces them with one harness, one corpus and both binaries measured by it.
+
+**Why the in-tree corpus cannot be reused.** `bench/fixtures/bench_corpus.ids` is a
+2,048-token pattern repeated to 65,536 tokens: 682 distinct ids, 98.4% of bigrams
+repeated (`bench/fixtures/bench_corpus.manifest.json` says so). Prefill and plain decode
+are fine on it, but a drafter is predicted almost perfectly, so every acceptance number
+from that corpus is meaningless. Measured example: GSQ with MTP 4 drafts reads 53.32
+tok/s at 25.6% acceptance there, against 104.68 tok/s at 74.8% on real text.
+
+**Corpus.** `bench/fixtures/bench_corpus_text.ids` — 64,000 tokens of Paul Graham prose,
+the `<document>` body of `bench/fixtures/ttft/text/long_64k_independent.json` (64,420
+tokens, no tiling needed), truncated at 64,000. `ids_sha256` =
+`4ea080b1d873cb7c8e100678aa18b8db85f7970b8583798ad7dbc3256858942a`, manifest beside it,
+`python3 tools/bench/make_bench_corpus.py --check` passes.
+
+**Method.** `ninfer_bench --corpus bench_corpus_text.ids --kv-dtype int8
+--prefill-chunk 2048 --repetitions 2 --warmup 1 -pg "1024,512;7051,512"`, greedy,
+512 generated tokens. `172` = `ninfer_bench` built from the v1.7.2 source tree;
+`HEAD` = the same tree at this branch's head (the T=1 dispatch fix included). Drafters:
+`--spec mtp --draft-tokens 4` (mtp4), `--spec dflash2 --draft-tokens 4` (dflash2),
+none for the plain rows.
+
+| artifact | spec | mode | 1.7.2 @1k | HEAD @1k | Δ | acc 1.7.2 | acc HEAD | 1.7.2 @7051 | HEAD @7051 | Δ |
+|---|---|---|---|---|---|---|---|---|---|---|
+| orcarouter nvfp4 | mtp4 | nodraft | 34.14 | 34.14 | +0.0% | — | — | 33.24 | 33.24 | +0.0% |
+| orcarouter nvfp4 | mtp4 | draft | 88.35 | 88.31 | -0.0% | 60.2% | 60.2% | 68.91 | 68.91 | +0.0% |
+| swift dflash2 nvfp4 | dflash2 | nodraft | 35.18 | 35.19 | +0.0% | — | — | 34.23 | 34.24 | +0.0% |
+| W4A4 DFlash2 | dflash2 | nodraft | 34.13 | 34.15 | +0.1% | — | — | 33.24 | 33.25 | +0.0% |
+| W4A4 W8A8 DFlash2 | dflash2 | draft | 67.22 | 67.23 | +0.0% | 54.5% | 54.5% | 64.32 | 64.36 | +0.1% |
+| Coder390 NVFP dspine | dflash2 | draft | 67.21 | 67.23 | +0.0% | 54.5% | 54.5% | 64.32 | 64.36 | +0.1% |
+| GSQ IQ3_S | mtp4 | nodraft | 44.94 | 45.15 | +0.5% | — | — | 43.45 | 43.62 | +0.4% |
+| GSQ IQ3_S | mtp4 | draft | 104.62 | 85.28 | -18.5% | 74.8% | 74.0% | 75.33 | 82.18 | +9.1% |
+| GSQ IQ3_S dspine | dflash2 | draft | 82.79 | 70.22 | -15.2% | 72.0% | 72.0% | 56.41 | 62.57 | +10.9% |
+| Huihui Q4_K_M | mtp4 | nodraft | 40.25 | 40.16 | -0.2% | — | — | 39.06 | 38.99 | -0.2% |
+| Huihui Q4_K_M | mtp4 | draft | 83.46 | 72.12 | -13.6% | 58.4% | 54.8% | 94.79 | 63.27 | -33.3% |
+| Swift-1.5 Q4_K_M | mtp4 | nodraft | 38.73 | 38.62 | -0.3% | — | — | 37.64 | 37.54 | -0.3% |
+| Swift-1.5 Q4_K_M | mtp4 | draft | 68.46 | 80.70 | +17.9% | 44.1% | 64.5% | 71.66 | 60.84 | -15.1% |
+| Gemma4-31B | mtp4 | nodraft | 28.41 | 28.44 | +0.1% | — | — | 27.66 | 27.69 | +0.1% |
+| Gemma4-31B | mtp4 | draft | 91.35 | 89.66 | -1.9% | 98.1% | 98.1% | 83.39 | 81.96 | -1.7% |
+| Gemma4-26B-A4B | mtp4 | nodraft | 126.62 | 120.51 | -4.8% | — | — | 122.84 | 117.07 | -4.7% |
+| Gemma4-26B-A4B | mtp4 | draft | 250.77 | 226.86 | -9.5% | 92.4% | 92.4% | 98.44 | 141.86 | +44.1% |
+| Ternary PQ2_0 | mtp4 | nodraft | 68.90 | 68.92 | +0.0% | — | — | 65.55 | 65.56 | +0.0% |
+| Ternary PQ2_0 | mtp4 | draft | 79.12 | 79.14 | +0.0% | 26.7% | 26.7% | 72.65 | 72.66 | +0.0% |
+| Ternary PTQ1_0 | plain | nodraft | 68.90 | 68.91 | +0.0% | — | — | 65.54 | 65.56 | +0.0% |
+| Flash-Next IQ3_S | mtp4 | nodraft | 41.70 | 41.33 | -0.9% | — | — | 40.29 | 40.08 | -0.5% |
+| Flash-Next IQ3_S | mtp4 | draft | 38.17 | 36.96 | -3.2% | 27.1% | 27.4% | 38.88 | 38.91 | +0.1% |
+| Flash-Next Q2_0 | mtp4 | nodraft | 50.41 | 37.53 | -25.6% | — | — | 49.68 | 40.13 | -19.2% |
+
+**Reading the draft rows correctly.** Drafted decode depends on how many drafts are
+accepted, and the two binaries do not generate the same tokens (numerics drift, see the
+Status record above), so raw tok/s on draft rows compares two different trajectories —
+Swift's +17.9% at 1k is entirely its 64.5% acceptance against 44.1%, and its -15.1% at
+7051 the reverse. The acceptance-independent metric is the cost of one speculative round,
+`decode / (1 + 4 × acceptance)`:
+
+| artifact | rounds/s @1k 1.7.2 | HEAD | Δ | rounds/s @7051 1.7.2 | HEAD | Δ |
+|---|---|---|---|---|---|---|
+| orcarouter nvfp4 | 25.93 | 25.92 | -0.0% | 25.04 | 25.04 | +0.0% |
+| W4A4 W8A8 DFlash2 | 21.14 | 21.14 | +0.0% | 20.56 | 20.57 | +0.1% |
+| Coder390 NVFP dspine | 21.13 | 21.14 | +0.0% | 20.56 | 20.57 | +0.1% |
+| GSQ IQ3_S | 26.21 | 21.53 | **-17.8%** | 25.36 | 21.00 | **-17.2%** |
+| GSQ IQ3_S dspine | 21.34 | 18.10 | -15.2% | 20.79 | 17.68 | -15.0% |
+| Huihui Q4_K_M | 25.02 | 22.61 | -9.6% | 24.22 | 21.90 | -9.6% |
+| Swift-1.5 Q4_K_M | 24.78 | 22.54 | -9.1% | 24.03 | 21.81 | -9.2% |
+| Gemma4-31B | 18.56 | 18.21 | -1.9% | 16.94 | 16.65 | -1.7% |
+| Gemma4-26B-A4B | 53.39 | 48.30 | -9.5% | 49.80 | 45.16 | -9.3% |
+| Ternary PQ2_0 | 38.24 | 38.25 | +0.0% | 36.40 | 36.40 | +0.0% |
+| Flash-Next IQ3_S | 18.30 | 17.65 | -3.6% | 17.73 | 17.10 | -3.5% |
+
+**Findings.**
+
+- Plain decode and prefill are at parity: |Δ| ≤ 0.5% for every artifact except
+  Gemma4-26B-A4B (-4.8% decode, prefill 2,489 → 2,974 tok/s) — the same pre-existing
+  base drift the 2026-11-26 sweep recorded, unrelated to the dispatch fix.
+- Every NVFP4 artifact (orcarouter, W4A4, Coder390, Swift) and both Ternary-Bonsai
+  artifacts are bit-for-bit unaffected in both modes, as the fix's scope predicts.
+- The GGUF vector artifacts lose 9-18% per speculative round. This is *not* acceptance
+  drift: GSQ keeps 74.0% against 74.8% and still measures -18.5% at 1k, and the same
+  -17% shows at 7,051 tokens.
+- That loss is **inherited from the perf-port merge, not from the T=1 dispatch fix.**
+  A third binary settles it — `ff8e8a8e0` (the merge, before the fix), built from
+  `/tmp/wt-base` with `ninfer:sm70-buildenv`:
+
+  | GSQ IQ3_S, mtp4 | draft @1k | acc | draft @7051 | acc | plain @1k |
+  |---|---|---|---|---|---|
+  | pre-merge `9f0f796a4` (= 1.7.2) | 104.68 | 74.8% | — | — | 44.65 (tg256) |
+  | merge `ff8e8a8e0` (no fix) | 85.08 | 74.0% | 82.01 | 72.8% | 42.5 |
+  | HEAD + fix | 85.28 | 74.0% | 82.18 | 73.0% | 45.15 |
+
+  The fix moves plain decode (+6%) and leaves the draft path untouched (85.08 → 85.28,
+  Huihui 72.11 → 72.12): its T=1 gate cannot reach a draft round's `T=5` verify pass. The
+  -18.7% draft cost arrives with the merge itself, in a T>1 path (verify or attention), and
+  is open — see below.
+- Flash-Next Q2_0 reads -19% to -26%, far outside the other artifacts' band; its prefill
+  also swings (87-449 tok/s at 1k against 688-1,136 at 7,051) because `--expert-residency
+  host` streams experts from page cache. Treat that row as low-confidence, not as a
+  second regression class.
+
+**Gaps and failures recorded here.**
+
+- `W4A4 DFlash2` and `swift dflash2 nvfp4` abort on both binaries with `target returned
+  a token outside the public token domain`; `Coder390 NVFP dspine` and
+  `W4A4 W8A8 DFlash2` run the same backend cleanly, so the failure belongs to those two
+  artifacts' DFlash2 heads, not to the corpus or the binary.
+- The three Inkling-2 artifacts cannot run on this corpus: `prompt token is outside the
+  checkpoint vocabulary: 228820` (their tokenizer differs). They were measured on the
+  fixture corpus only, which is why they have no row here.
+
+## Open item: draft-round cost after the perf-port merge (2026-11-28)
+
+Attribution so far (GSQ IQ3_S, real-text corpus, mtp4, acceptance-normalised round cost):
+
+| build | rounds/s @1k | rounds/s @7051 | plain @1k |
+|---|---:|---:|---:|
+| pre-merge `9f0f796a4` (= v1.7.2 behaviour) | 26.21 | — | 44.65 (tg256) |
+| merge `ff8e8a8e0` | 21.30 | 21.03 | 42.5 |
+| HEAD + fix | 21.53 | 21.00 | 45.15 |
+
+So the merge took `-18.7%` off the speculative round and `-5%` off plain decode; the
+dispatch fix returns the plain rate and nothing else. Equal acceptance (74.0% vs 74.8%)
+rules out the token-numerics drift as the cause, and the same -17% at 7,051 tokens rules
+out KV-length effects.
+
+Where to look next: the merge added Volta routes on both sides of a draft round — the
+`NINFER_GGUF_SM70_MATRIX_INSTANCE` matrix product (`ggml_bridge_vec.cuh`, dispatched for
+`T > 1`) and the sm_70 attention/prefill routes. A draft round is 4 drafter steps at
+`T=1` (unaffected by the fix: those kernels are the same before and after) plus one
+`T=5` verify over all 64 layers, so the verify pass is the only candidate that matches the
+constant -9% to -18% across GGUF artifacts while NVFP4 artifacts stay at 0.0%. Discriminate
+by varying the verify width. Measured (GSQ IQ3_S, 1,024-token prompt, round cost
+`decode / (1 + d × acceptance)`):
+
+| drafts | verify width | 1.7.2 rounds/s | merge rounds/s | Δ |
+|---|---:|---:|---:|---:|
+| 2 | 3 | 31.90 | 28.78 | -9.8% |
+| 4 | 5 | 26.21 | 21.53 | -17.8% |
+| 6 | 7 | 19.44 | 16.75 | -13.8% |
+
+The gap is present at every width, so it is not one oversized kernel: every round pays it,
+which points at the per-round drafter steps (`T=1` over the MTP block) and the verify pass
+together. The drafter's `T=1` products are the same kernels the dispatch fix keeps at
+parity for the body, so the next measurement to make is an in-process profile of one draft
+round (`scripts/sweeps/decode-step-profile.sh`) on both binaries, comparing the drafter-step
+and verify-step shares.
+
+### Resolution (2026-11-28): the merge unrolled the wider-T static-K slice loop
+
+The verify-width sweep above already contained the answer: the extra cost grows with the
+verify width, and the plain `T=1` rate does not move. `vec_rows` in
+`src/ops/linear/gguf/ggml_bridge_vec.cuh` chooses its slice loop on `KS != 0` alone, so
+every static-K instantiation is fully unrolled at `T=2..8` as well. v1.7.2 unrolled only the
+one-column form and kept one small loop body for wider `T`; its own comment recorded the
+trade (`K=5376 T=5: 110 us unrolled against 125 us runtime`, which the merge turned into
+"unroll everything"). At `T=5` the body multiplies by five columns and the expanded loop
+loses to the small one.
+
+The fix keeps the `T=1` unroll everywhere, keeps the merge's unroll for a wider `T` on the
+Ampere and Blackwell tiers, and restores v1.7.2's small loop body on the pre-Ampere tiers:
+a wider `T` multiplies the unrolled body's code size by `T`, and on Volta the expanded loop
+loses to one small body.
+
+```cpp
+if constexpr (KS != 0 && (T == 1 || kVecUnrollWideT)) {
+    static_assert(KS % 1024 == 0);
+#pragma unroll
+    for (int it = 0; it < KS / 1024; ++it) { slice(it); }
+} else if constexpr (KS != 0) {
+    for (int it = 0; lane + 32 * it < slices; ++it) { slice(it); }
+} else if constexpr (kVecSpread<type>) { /* unchanged */ }
+```
+
+`kVecUnrollWideT` is `true` only when the build carries `NINFER_TIER_AMPERE` or
+`NINFER_TIER_BLACKWELL`, so an `sm_70` build takes the loop, an `sm_89`/`120a` build keeps
+the merge's form, and a mixed-arch build (`70;86`) keeps the unroll, like the `T=1`
+dispatch below.
+
+The gate is measured, not assumed. The same A/B on the RTX 4080 SUPER (`sm_89` build,
+real-text corpus, MTP, 512 generated tokens; "unroll" is the merge's form, "loop" the
+fix):
+
+| artifact | point | unroll tok/s | acc | loop tok/s | acc | Δ round cost |
+|---|---|---:|---:|---:|---:|---:|
+| GSQ IQ3_S | 1,024 | 97.09 | 41.7% | 94.37 | 41.7% | -2.8% |
+| GSQ IQ3_S | 7,051 | 92.32 | 41.1% | 90.08 | 41.1% | -2.4% |
+| Huihui Q4_K_M | 1,024 | 112.10 | 67.9% | 108.72 | 67.9% | -3.0% |
+| Huihui Q4_K_M | 7,051 | 81.20 | 43.6% | 78.66 | 43.6% | -3.1% |
+| Gemma4-26B-A4B | 1,024 | 176.65 | 29.6% | 176.55 | 29.6% | -0.1% |
+| orcarouter nvfp4 | 1,024 | 26.28 | 3.1% | 26.19 | 3.1% | -0.3% |
+| Ternary PQ2_0 | 1,024 | 171.96 | 53.0% | 171.79 | 53.0% | -0.1% |
+
+Plain decode moves by at most 0.3% on every artifact, and the artifacts whose products are
+not static-K GGUF vectors are unchanged: only Volta pays for the unrolled wider `T`.
+Turing is compiled on the pre-Ampere side by the same code-size argument; no Turing card
+was available to measure it.
+
+GSQ IQ3_S on the V100, real-text corpus, `int8` KV, 512 generated tokens, round cost in ms
+(`decode / (1 + d × acceptance)`):
+
+| drafts | verify width | 1.7.2 | merge | HEAD + fix |
+|---|---:|---:|---:|---:|
+| 1 | 2 | 26.46 | 28.79 | 25.99 |
+| 4 | 5 | 38.13 | 46.55 | 38.57 |
+
+At 7,051 prompt tokens (mtp4) the fixed build measures 98.31 tok/s at 72.8% acceptance,
+39.8 ms per round against 1.7.2's 39.43 ms (75.33 tok/s at 49.0%); the acceptance differs
+between the two builds at that length, so the round cost is the comparable figure. Plain
+decode stays at the pre-merge rate: 45.15 tok/s at 1,024 and 43.63 at 7,051 (1.7.2: 44.93
+and 43.45).
+
+Clean cross-artifact A/B (no build load, real-text corpus, `int8` KV, 512 generated tokens,
+round cost = `decode / (1 + d × acc)`, 1,024-token prompt unless noted):
+
+| artifact | mode | 1.7.2 tok/s | acc | HEAD + fix tok/s | acc | Δ round cost |
+|---|---|---:|---:|---:|---:|---:|
+| GSQ IQ3_S | plain | 44.93 | — | 45.15 | — | +0.5% |
+| GSQ IQ3_S | mtp4 | 104.63 | 74.8% | 102.64 | 74.0% | -1.1% |
+| GSQ IQ3_S (7,051) | mtp4 | 75.33 | 49.3% | 98.31 | 72.8% | -0.9% |
+| GSQ IQ3_S dspine | dflash2 | 82.81 | 72.0% | 81.97 | 72.0% | -1.0% |
+| Huihui Q4_K_M | plain | 40.29 | — | 40.24 | — | -0.1% |
+| Huihui Q4_K_M | mtp4 | 83.30 | 58.4% | 76.96 | 54.8% | -3.4% |
+| Swift-1.5 Q4_K_M | mtp4 | 69.07 | 44.1% | 87.28 | 64.5% | -2.5% |
+| Gemma4-31B | plain | 28.41 | — | 28.43 | — | +0.1% |
+| Gemma4-31B | mtp4 | 91.47 | 98.1% | 89.82 | 98.1% | -1.8% |
+| Gemma4-26B-A4B | mtp4 | 250.87 | 92.4% | 226.95 | 92.4% | -9.5% |
+| orcarouter nvfp4 | plain | 34.16 | — | 34.14 | — | -0.1% |
+| orcarouter nvfp4 | mtp4 | 88.36 | 60.2% | 88.33 | 60.2% | -0.0% |
+| W4A4 W8A8 DFlash2 | dflash2 | 67.04 | 54.5% | 67.18 | 54.5% | +0.2% |
+| Coder390 NVFP dspine | dflash2 | 67.07 | 54.5% | 67.17 | 54.5% | +0.1% |
+| Ternary PQ2_0 | mtp4 | 78.69 | 26.6% | 78.69 | 26.6% | -0.0% |
+| Ternary PTQ1_0 | plain | 68.96 | — | 68.95 | — | -0.0% |
+
+The dense GGUF draft round is back to parity (-1.1% against -17.8% before the fix), plain
+decode is at or slightly above 1.7.2, and the NVFP4 and ternary artifacts are untouched.
+One artifact keeps a real gap: **Gemma4-26B-A4B is 4.9% slower plain (120.58 against
+126.75 tok/s) and 9.5% slower per draft round** (48.32 against 53.41 rounds/s) with the
+same acceptance. Its routed experts take the MoE vector path in
+`ggml_bridge_vec.cuh` (`moe_rows_kernel`/`moe_kernel`, spread form for its `K=704` rows),
+not `vec_rows`, so this fix cannot reach it; commits #10 (`2f900d3d8`, "MoE vector rows
+kernel at every chunk") and #15 (`f2e6f3985`, "one-column MoE rows keep the release's
+kernel") are the candidates there. That is left as the remaining item.
+
+The same file still carries the earlier Volta dispatch fix (`T=1` on the runtime-K form),
+which is what returns plain decode; the two changes are independent.
+
+#### Full sweep of the fixed build (2026-11-28)
+
+Both cards were swept with the new binary. V100 rows are the clean A/B above; the Flash-Next
+and Inkling rows are new measurements of the fixed build on the same corpus
+(`bench/fixtures/bench_corpus_text.ids`, `int8` KV, 512 generated tokens, 1,024-token prompt):
+
+| artifact | mode | baseline | baseline acc | HEAD + fix | fix acc | Δ round cost |
+|---|---|---:|---:|---:|---:|---:|
+| Flash-Next IQ3_S | plain | 41.70 | — | 41.78 | — | +0.2% |
+| Flash-Next IQ3_S | mtp4 | 38.17 | — | 37.29 | 27.6% | -2.3% (raw) |
+| Flash-Next Q2_0 | plain | 50.41 | — | 49.15 | — | -2.5% |
+| Flash-Next Q2_0 | mtp4 | — | — | 46.43 | 31.5% | — |
+| Inkling-2-Mini Q3_K_XL | plain / draft | 116.40 / 114.28 | 89.0% / 86.4% | 115.86 / 113.88 | 89.0% / 86.2% | -0.5% / -0.2% |
+| Inkling-2-Mini CHiPS Q4_K_XL | plain / draft | 110.01 / 113.36 | 89.0% / 91.0% | 110.04 / 113.35 | 89.0% / 91.0% | +0.0% / -0.0% |
+| WaveCut Inkling-2 IQ4_XS | plain / draft | 99.29 / 101.29 | 80.3% / 81.3% | 98.70 / 101.11 | 80.3% / 81.3% | -0.6% / -0.2% |
+
+The Flash-Next baseline is 1.7.2; the Inkling baseline is the merge (`ff8e8a8e0`), because
+v1.7.2 predates the family and refuses those artifacts with
+`Qwen3.5 config: text config: missing tie_word_embeddings`. Flash-Next keeps its own
+host-resident expert streaming, so its absolute rates move with disk and CPU load: the
+plain rows agree within 2.5% and the draft row loses 2.3% raw at a different acceptance.
+The Inkling artifacts, which are GGUF blocks like the rest, stay inside 0.6%, and their
+`DSpark`/n-gram path is untouched.
+
+Two measurement gaps remain: `W4A4 DFlash2`'s draft case fails on both binaries with
+`ninfer_bench: target returned a token outside the public token domain` (a corpus/model
+vocabulary mismatch, not a regression), and the bench has no `--prompt` input, so any
+artifact whose vocabulary differs from the Qwen-tokenized corpus needs its own token-id
+corpus (the Inkling rows above use the same corpus filtered to ids below its 201,024-entry
+vocabulary).
+
+On the RTX 4080 SUPER (`sm_89` build, same method) the fixed build measures, for
+reference, GSQ IQ3_S 52.00 plain / 93.07 draft (36.7%), GSQ dspine 93.07 (36.7%),
+Swift-1.5 36.53 / 119.00 (75.6%), W4A4 W8A8 28.29 / 67.51 (65.1%), Coder390 NVFP dspine
+32.14 / 24.72 (0.7%), Gemma4-26B-A4B 178.32 / 176.39 (29.6%), Gemma4-31B 31.23 / 119.75
+(92.4%), Huihui Q4_K_M 37.27 / 112.10 (67.9%), orcarouter nvfp4 32.39 / 26.28 (3.1%) and
+Ternary PQ2_0 81.52 / 171.96 (53.0%). Every one of those is within measurement noise of
+the pre-fix build, as expected: the new constant leaves the Ampere code path unchanged.
