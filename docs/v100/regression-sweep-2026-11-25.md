@@ -185,8 +185,11 @@ keeps the MoE spread form on every tier:
 
 - `ggml_bridge_vec.cuh`:
   - `kVecSpread` (sm_80+ only) gates the spread tail in `vec_rows` (the dense product).
-  - the MoE `moe_rows1_kernel` (chunk 1) and `moe_rows_kernel` (chunks 2-8) stay on
-    every tier - both are capture-safe, the non-spread `moe_kernel` is not.
+  - the MoE `moe_rows1_kernel` (chunk 1) and `moe_rows_kernel` (chunks 2-8) stayed on
+    every tier in this change. **Superseded 2026-11-29:** they cost the SIMT path too and
+    are now gated with `kMoeSpreadRows`; the capture failure of these attempts came from
+    their gate's mechanism, not from `moe_kernel`'s capture behavior. See
+    "Resolution (2026-11-29): the MoE spread rows on the SIMT path" below.
   - `kSpreadForm` itself is arch-independent (format-level eligibility).
 - `gguf_linear.cpp`: `gguf_vector_project` flushes one product per launch in builds with
   no sm_80+ tier (`NINFER_TIER_AMPERE`/`NINFER_TIER_BLACKWELL` undefined) - `vec_launch`
@@ -808,3 +811,132 @@ Swift-1.5 36.53 / 119.00 (75.6%), W4A4 W8A8 28.29 / 67.51 (65.1%), Coder390 NVFP
 (92.4%), Huihui Q4_K_M 37.27 / 112.10 (67.9%), orcarouter nvfp4 32.39 / 26.28 (3.1%) and
 Ternary PQ2_0 81.52 / 171.96 (53.0%). Every one of those is within measurement noise of
 the pre-fix build, as expected: the new constant leaves the Ampere code path unchanged.
+
+### Resolution (2026-11-29): the MoE spread rows on the SIMT path
+
+After the wider-T slice-loop fix, every V100 artifact was back within ~3% of v1.7.2 on the
+calibrated corpus except one: Gemma 4 26B-A4B, plain 126.75 -> 120.58 tok/s (-4.9%) and
+mtp4 250.87 -> 226.95 at an unchanged 92.4% acceptance, a round cost of 53.42 -> 48.33 ms
+(-9.5%). The equal acceptance rules out a drafter or numerical cause: the step itself
+became slower.
+
+#### Attribution
+
+The merge routes a MoE product whose K leaves a remainder of 32-wide slice groups
+(`(args.k / 32) % 32 != 0`) to two new kernels, `moe_rows1_kernel` at chunk 1 and
+`moe_rows_kernel` at chunks 2-8 (`ggml_bridge_vec.cuh`, `moe_launch_chunk`), and it
+dropped the release's static-K dispatch (`kMoeStaticK`, `case 704` / `case 2816`). The
+release's one-column `moe_kernel` served every shape.
+
+Gemma 4 26B-A4B is the only V100 artifact whose MoE shapes leave that remainder: its
+routed expert products are up `K=2816` and down `K=704` (hidden 2816, `moe_intermediate`
+704, 128 experts). The other GGUF MoE artifacts measure `K` as a multiple of 1024 (GSQ
+IQ3_S 5120/6144/17408, Huihui Q4_K_M, Swift-1.5, orcarouter, W4A4), so `(k / 32) % 32` is
+zero and they never take the rows kernels - which matches the per-artifact pattern
+exactly: the one artifact that changed is the one that takes those kernels.
+
+A worktree build with both dispatch branches removed for `sm_70` returned Gemma 4 26B-A4B
+to plain 127.73 and mtp4 247.88 (92.4%), i.e. the whole residue, while the dense control
+(Gemma 4 31B, 89.82) and the artifacts that never take the rows kernels stayed put.
+
+#### Fix
+
+`ggml_bridge_vec.cuh` adds `kMoeSpreadRows`, `kSpreadForm` on sm_80+ and `false` on the
+SIMT tiers, and both dispatch sites use it. The gate is the build's tier macro
+(`NINFER_TIER_AMPERE` / `NINFER_TIER_BLACKWELL`), not `__CUDA_ARCH__`: `moe_launch_chunk`
+is host code that is compiled once for both passes, so a device-only gate left the host
+launching a specialization the device pass had discarded, and the V100 build failed with
+`gguf moe product launch: invalid resource handle`. That is the same failure the earlier
+gate attempt hit - it was the mechanism of that gate, not `moe_kernel`'s capture behavior.
+
+V100 verification (real-text corpus, int8 KV, 1,024 prompt / 512 generated; round cost =
+decode / (1 + 4 x accept)):
+
+| case | v1.7.2 | before (HEAD) | after | after round cost | Δ vs v1.7.2 |
+|---|---:|---:|---:|---:|---:|
+| Gemma4-26B-A4B plain | 126.75 | 120.58 | 127.73 | — | +0.8% |
+| Gemma4-26B-A4B mtp4 | 250.87 (92.4%) | 226.95 (92.4%) | 247.98 (92.4%) | 52.79 ms | -1.2% |
+| Gemma4-31B dense control plain | 28.41 | 28.43 | 28.43 | — | +0.1% |
+| Gemma4-31B dense control mtp4 | 91.47 (98.1%) | 89.82 | 89.82 | 18.24 ms | -1.7% |
+
+Capture is verified the way production exercises it: a `ninfer-serve` built from the same
+tree starts Gemma4-26B-A4B with `CUDA graphs ready`, answers the probe ("The capital of
+France is" -> Paris) and decodes at 230 tok/s with 8/8 drafts accepted.
+
+#### Full sweep of the MoE-gated build (2026-11-29)
+
+All V100 artifacts on `bench/fixtures/bench_corpus_text.ids` (`int8` KV, `--repetitions 3`,
+1,024 prompt / 512 generated; GSQ also at 7,051), against the v1.7.2 baseline of the
+calibrated section:
+
+| artifact | mode | v1.7.2 | after | accept | Δ round cost |
+|---|---|---:|---:|---:|---:|
+| GSQ IQ3_S | plain / mtp4 | 44.93 / 104.63 (74.8%) | 45.15 / 102.65 (74.0%) | 74.0% | -1.1% |
+| GSQ IQ3_S @ 7,051 | plain / mtp4 | 43.50 / 75.33 (49.3%) | 43.63 / 98.35 (72.8%) | 72.8% | -0.9% |
+| GSQ IQ3_S dspine | dflash2 | 82.81 | 81.97 | 72.0% | -1.0% |
+| Huihui Q4_K_M | plain / mtp4 | 40.29 / 83.30 (58.4%) | 40.20 / 77.11 (54.8%) | 54.8% | -3.4% |
+| Swift-1.5 Q4_K_M | mtp4 | 69.07 (44.1%) | 86.90 (64.5%) | 64.5% | -2.0% |
+| orcarouter nvfp4 | plain / mtp4 | 34.16 / 88.36 (60.2%) | 34.16 / 88.31 (60.2%) | 60.2% | -0.0% |
+| W4A4 W8A8 DFlash2 | dflash2 | 67.04 (54.5%) | 67.18 (54.5%) | 54.5% | +0.2% |
+| Coder390 NVFP dspine | dflash2 | 67.07 (54.5%) | 67.18 (54.5%) | 54.5% | +0.2% |
+| Ternary-Bonsai PQ2_0 | mtp4 | 78.69 (26.7%) | 78.70 (26.6%) | 26.6% | -0.2% |
+| Ternary-Bonsai PTQ1_0 | plain | 68.96 | 68.96 | — | +0.0% |
+| Gemma4-26B-A4B | plain / mtp4 | 126.75 / 250.87 (92.4%) | 127.73 / 247.98 (92.4%) | 92.4% | -1.2% |
+| Gemma4-31B | plain / mtp4 | 28.41 / 91.47 (98.1%) | 28.43 / 89.82 (98.1%) | 98.1% | -1.7% |
+
+Inkling-2 Mini is compared with the merge baseline (`ff8e8a8e0`), because v1.7.2 predates
+the family; its shapes also leave remainders, so it gains from the gate as well:
+
+| artifact | mode | merge | 2026-11-28 fix | after | Δ vs merge |
+|---|---|---:|---:|---:|---:|
+| Inkling-2 Mini Q3_K_XL | plain | 116.40 | 115.86 | 119.13 | +2.3% |
+| Inkling-2 Mini Q3_K_XL | mtp4 | 114.28 | 113.88 | 119.96 | +5.0% |
+| Inkling-2 Mini CHiPS Q4_K_XL | plain | 110.01 | 110.04 | 113.32 | +3.0% |
+| Inkling-2 Mini CHiPS Q4_K_XL | mtp4 | 113.36 | 113.35 | 114.14 | +0.7% |
+| WaveCut Inkling-2 Mini IQ4_XS | plain | 99.29 | 98.70 | 101.61 | +2.3% |
+| WaveCut Inkling-2 Mini IQ4_XS | mtp4 | 101.29 | 101.11 | 102.43 | +1.1% |
+
+Flash-Next keeps its host-resident expert streaming, so it is reported but low-confidence
+(the draft rows carry ±3-6 tok/s of run-to-run spread):
+
+| artifact | mode | v1.7.2 | 2026-11-28 fix | after | after accept |
+|---|---|---:|---:|---:|---:|
+| Flash-Next IQ3_S | plain | 41.70 | 41.78 | 41.43 | — |
+| Flash-Next IQ3_S | mtp4 | 38.17 | 37.29 (27.6%) | 40.43 (31.0%) | 31.0% |
+| Flash-Next Q2_0 | plain | 50.41 | 49.15 | 49.73 | — |
+| Flash-Next Q2_0 | mtp4 | — | 46.43 (31.5%) | 48.22 (30.8%) | 30.8% |
+
+The bench previously reported `W4A4 DFlash2`'s draft case as
+`target returned a token outside the public token domain`; on this build the 1,024-token
+prompt passes (67.18 tok/s, 54.5%). The failure came from the 7,051-token prompt, whose
+text contains a token outside that artifact's vocabulary, not from the kernel.
+
+Only the `sm_70` build changes: `kMoeSpreadRows` is preprocessor-selected, so the `sm_89`
+and `sm_120a` builds keep the ported kernels verbatim. The `sm_89` binary was rebuilt from
+the same tree and its sweep is recorded in the next subsection.
+
+#### The same gate on the RTX 4080 SUPER (`sm_89`, 2026-11-30)
+
+`kMoeSpreadRows` is selected by the tier macros, so the `sm_89` build keeps the ported
+rows kernels verbatim. A binary rebuilt from the same tree (766 MB bench, ~38 min of
+incremental compile) measures, against the 2026-11-28 build on the same card and method:
+
+| artifact | mode | 2026-11-28 build | this build | verdict |
+|---|---|---:|---:|---|
+| GSQ IQ3_S | plain / mtp4 | 52.00 / 93.07 (36.7%) | 52.03 / 96.73 (41.7%) | +0.1% / +3.9% (accept 41.7% here) |
+| Huihui Q4_K_M | plain / mtp4 | 37.27 / 112.10 (67.9%) | 37.26 / 111.95 (67.9%) | -0.0% / -0.1% |
+| Gemma4-26B-A4B | plain / mtp4 | 178.32 / 176.39 (29.6%) | 178.55 / 176.45 (29.6%) | +0.1% / +0.0% |
+| Ternary-Bonsai PQ2_0 | mtp4 | 81.52 plain / 171.96 (53.0%) | 172.15 (53.0%) | +0.1% |
+| Inkling-2 Mini CHiPS Q4_K_XL | plain | — | 187.25 | new row |
+
+Nothing on the Ampere path moves: the same accepts give the same rates, and the one row
+whose acceptance differs (GSQ 36.7% -> 41.7%) lands on the earlier `sm_89` figure for that
+acceptance (97.09 at 41.7%).
+
+The gate is reachable only by MoE artifacts whose expert K leaves a 32-slice remainder. An audit
+of every artifact in the local set (`tools.artifact.inspect --bindings`) finds exactly two such
+families: Gemma4-26B-A4B (gate_up K=2816, down K=704) and the four Inkling-2 Mini artifacts
+(gate_up K=2304, down K=1152). Everything else is dense, or MoE with K a multiple of 1024, and
+takes the same code either way. All five measured faster with the gate on V100: Inkling
+Q3_K_XL plain 116.40 -> 119.13, CHiPS Q4_K_XL 110.01 -> 113.32, `allgguf` 110.03 -> 113.32,
+WaveCut IQ4_XS 99.29 -> 101.61; 26B-A4B plain 120.58 -> 127.73.

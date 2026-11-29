@@ -793,15 +793,30 @@ inline constexpr bool kSpreadForm = type != GGML_TYPE_Q2_K && type != GGML_TYPE_
 // The spread pays on sm_80+ (upstream measured the 3090/4090/5090) but costs on the SIMT path:
 // with it, V100 decode measures -6% plain and -8..-15% at speculative-verify widths
 // (docs/v100/regression-sweep-2026-11-25.md). sm_75 shares the SIMT path.
-// Only the dense vec_rows is gated this way; the MoE spread form (moe_rows_kernel) must stay on
-// every tier because the non-spread moe_kernel fails V100's CUDA-graph capture
-// (docs/v100/regression-sweep-2026-11-25.md).
 template <ggml_type type>
 inline constexpr bool kVecSpread =
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     false;
 #else
     kSpreadForm<type>;
+#endif
+
+// The MoE spread form (moe_rows_kernel at chunks 2-8, moe_rows1_kernel at chunk 1) pays on sm_80+
+// too, and costs on the SIMT path: on the one artifact whose shapes leave a remainder (Gemma 4
+// 26B-A4B, up K=2816, down K=704) V100 measured 120.58 plain and 226.95 spec against the release's
+// one-column moe_kernel at 126.75 and 250.87 tok/s, and the gated build returns to 127.73 and
+// 247.88. An earlier gate here also broke V100's CUDA-graph capture; that failure came from the
+// rest of that attempt, not from moe_kernel, which captures fine on this form (2026-11-29,
+// docs/v100/regression-sweep-2026-11-25.md).
+// The tier macro, not __CUDA_ARCH__: moe_launch_chunk is host code that runs once for both passes,
+// so a device-only gate would leave the host launching a specialization the device pass discarded
+// (V100 rejected it with "gguf moe product launch: invalid resource handle").
+template <ggml_type type>
+inline constexpr bool kMoeSpreadRows =
+#if defined(NINFER_TIER_AMPERE) || defined(NINFER_TIER_BLACKWELL)
+    kSpreadForm<type>;
+#else
+    false;
 #endif
 
 // The rows of one product that block `block` of `blocks` takes: each warp kRows of them (one
@@ -1627,9 +1642,10 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_rows1_kernel(MoeVecArgs p)
 
 template <ggml_type type, int T, bool Fused, bool Cooperative = false>
 void moe_launch_chunk(const MoeVecArgs& args, int max_active, cudaStream_t stream) {
-    // One column a pass: the release's decode form on every tier (moe_rows_kernel<1> ran 2.4%
-    // slower on a 3090). Where K leaves a remainder of slices it keeps every lane busy.
-    if constexpr (T == 1 && !Fused && kSpreadForm<type>) {
+    // One column a pass: the release's decode form (moe_rows_kernel<1> ran 2.4% slower on a 3090).
+    // Where K leaves a remainder of slices it keeps every lane busy. Gated to sm_80+ with the rest
+    // of the spread form: the SIMT path is faster with the one-column moe_kernel (kMoeSpreadRows).
+    if constexpr (T == 1 && !Fused && kMoeSpreadRows<type>) {
         if ((args.k / 32) % 32 != 0) {
             const int per_block = kVecWarps * kMoeRows;
             const int groups    = (args.rows + per_block - 1) / per_block;
@@ -1641,9 +1657,9 @@ void moe_launch_chunk(const MoeVecArgs& args, int max_active, cudaStream_t strea
     }
     // T columns a pass at chunks 2-8: Inkling 2's DSpark decode with the same tokens went from
     // 131.1 to 140.2 tok/s on an RTX 3090 and from 165.1 to 171.2 on an RTX 4090. One column a
-    // pass there measured 128.5 and 164.5. The spread form is capture-safe on V100 (the
-    // non-spread moe_kernel is not), so it stays on every tier (docs/v100/...).
-    if constexpr (kSpreadForm<type>) {
+    // pass there measured 128.5 and 164.5. On the SIMT path the spread form costs, so it is gated
+    // to sm_80+ with the dense one (kMoeSpreadRows, docs/v100/...).
+    if constexpr (kMoeSpreadRows<type>) {
         if ((args.k / 32) % 32 != 0) {
             const int per_block = kVecWarps * (Fused ? kMoeRows / 2 : kMoeRows);
             const int groups    = (args.rows + per_block - 1) / per_block;
