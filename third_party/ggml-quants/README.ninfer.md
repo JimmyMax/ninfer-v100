@@ -22,11 +22,15 @@ The combine-loop barrier in `fattn-mma-f16.cuh` includes the exact condition fro
 
 The CPU experts' fast arithmetic (`--expert-cpu-arithmetic ggml`, Flash-Next host or disk
 experts computed on the CPU) compiles ggml's `ggml-quants.c` (row quantizers and dequantizers),
-ggml-cpu's scalar `quants.c` (generic vecdot fallbacks) and, on x86-64, its AVX2
-`arch/x86/quants.c` (`ggml_vec_dot_iq*_q8_K` and `_q8_0`, the kernels llama.cpp itself runs for
-these block types), as C11. `src/ggml-cpu/quants_host.c` fills the FP16/E8M0/UE4M3 lookup tables
-upstream keeps in ggml-cpu.c, and `src/ops/moe_experts/gguf_expert_cpu_ggml.cpp` drives the
-kernels: it quantizes the BF16 activations to q8_K (the i-quant gate and up projections) or
-q8_0 (the IQ4_NL and Q8_0 projections) with ggml's reference quantizers, and runs one vecdot
-per weight row and token. The default (`exact`) CPU arithmetic stays NInfer's own bit-for-bit
-q8_1 products.
+ggml-cpu's scalar `quants.c` (generic vecdot fallbacks) and, on x86-64, two ISA-specialized
+wrapper translation units of `arch/x86/quants.c` as C11 (`src/ops/moe_experts/ggml_quants_avx.c`
+with `-mavx -mf16c -mssse3 -msse4.1` and `src/ops/moe_experts/ggml_quants_avx2.c` with
+`-mavx2 -mfma -mf16c`, symbol-suffixed via `src/ops/moe_experts/ggml_quants_rename.h`). Local
+`NInfer:` additions in `arch/x86/quants.c` provide direct BF16->`q8_0`/`q8_K` quantizers (with
+fused nonfinite/scale checks) and batched multi-token `*_rows` kernels for the 8 supported
+Flash-Next formats (including AVX1 2-row unrolling at `T=1`, hoisted `q8_0` activation scales,
+direct bit-shift grid indexing for `iq3_s`/`iq2_xs`, and row prefetching). `src/ggml-cpu/quants_host.c`
+fills the FP16/E8M0/UE4M3 lookup tables upstream keeps in `ggml-cpu.c`, and
+`src/ops/moe_experts/gguf_expert_cpu_ggml.cpp` dispatches once per process by CPUID to AVX2 or
+AVX1 (or an explicit backend in tests). The default (`exact`) CPU arithmetic stays NInfer's own
+bit-for-bit `q8_1` products.

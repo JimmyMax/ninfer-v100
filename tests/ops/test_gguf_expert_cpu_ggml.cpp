@@ -234,7 +234,7 @@ GgmlActLayout layout_for(QType format) {
                                                                         : GgmlActLayout::Q8K;
 }
 
-void check(const Matrix& m, int tokens, std::mt19937& rng) {
+void check(const Matrix& m, int tokens, GgufCpuBackend backend, std::mt19937& rng) {
     std::normal_distribution<float> normal(0.0F, 1.0F);
     std::vector<std::uint16_t> x(std::size_t(tokens) * m.k);
     for (auto& v : x) { v = bf16(normal(rng)); }
@@ -258,14 +258,14 @@ void check(const Matrix& m, int tokens, std::mt19937& rng) {
         a.prepare_bf16(m.format, x.data(), m.k, tokens);
         gguf_cpu_rows(w, a, 0, m.rows, exact.data(), m.rows, GgufCpuBackend::Scalar);
     }
-    // The fast path.
+    // The fast path under the explicitly selected ISA backend.
     GgmlCpuActivation fa(16, m.k);
-    fa.prepare_bf16(layout_for(m.format), x.data(), m.k, tokens);
+    fa.prepare_bf16(layout_for(m.format), x.data(), m.k, tokens, backend);
     std::vector<float> y(oracle.size()), again(oracle.size());
     // Two row ranges, as the workers split them, then the whole matrix again.
-    gguf_cpu_rows_ggml(w, fa, 0, m.rows / 3, y.data(), m.rows);
-    gguf_cpu_rows_ggml(w, fa, m.rows / 3, m.rows, y.data(), m.rows);
-    gguf_cpu_rows_ggml(w, fa, 0, m.rows, again.data(), m.rows);
+    gguf_cpu_rows_ggml(w, fa, 0, m.rows / 3, y.data(), m.rows, backend);
+    gguf_cpu_rows_ggml(w, fa, m.rows / 3, m.rows, y.data(), m.rows, backend);
+    gguf_cpu_rows_ggml(w, fa, 0, m.rows, again.data(), m.rows, backend);
     double error = 0, norm = 0, peak = 0, worst = 0, diff = 0, diff_norm = 0;
     for (std::size_t i = 0; i < y.size(); ++i) {
         require(std::isfinite(y[i]), "nonfinite output");
@@ -395,13 +395,19 @@ void check_bf16_quantizers_bit_exact_vs_ref(std::mt19937& rng) {
 } // namespace
 
 int main() {
-    // T-03: on x86_64 builds, ggml kernels dispatch at run time to AVX2+FMA+F16C or AVX+F16C,
-    // so gguf_ggml_cpu_available() must report true on any host supporting either ISA.
+    // On x86_64 builds, ggml kernels dispatch at run time to AVX2+FMA+F16C or AVX+F16C;
+    // require AVX+F16C availability on x86_64 and exercise every available ISA backend explicitly
+    // so AVX1 kernels are always executed on AVX2 CI runners too.
 #if defined(__x86_64__) || defined(_M_X64)
-    const bool isa_ok = gguf_cpu_backend_available(GgufCpuBackend::Avx2) ||
-                        gguf_cpu_backend_available(GgufCpuBackend::Avx);
-    require(gguf_ggml_cpu_available() == isa_ok,
+    const bool has_avx  = gguf_cpu_backend_available(GgufCpuBackend::Avx);
+    const bool has_avx2 = gguf_cpu_backend_available(GgufCpuBackend::Avx2);
+    require(gguf_ggml_cpu_available() == (has_avx2 || has_avx),
             "gguf_ggml_cpu_available() disagreed with host ISA");
+    require(gguf_ggml_cpu_backend_available(GgufCpuBackend::Avx) == has_avx,
+            "gguf_ggml_cpu_backend_available(Avx) disagreed");
+    require(gguf_ggml_cpu_backend_available(GgufCpuBackend::Avx2) == has_avx2,
+            "gguf_ggml_cpu_backend_available(Avx2) disagreed");
+    require(has_avx, "x86_64 test host must support AVX + F16C for ggml CPU coverage");
 #endif
     if (!gguf_ggml_cpu_available()) {
         std::cout << "gguf_expert_cpu_ggml: skipped (CPU lacks required instruction set)\n";
@@ -410,17 +416,21 @@ int main() {
     try {
         std::mt19937 rng(20261030);
         check_bf16_quantizers_bit_exact_vs_ref(rng);
-        // The gate and up projections: k = 2560 (ten 256-value blocks).
-        for (const QType format : {QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS, QType::GGUF_IQ2_S,
-                                   QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_S, QType::GGUF_IQ4_XS,
-                                   QType::GGUF_IQ4_NL, QType::GGUF_Q8_0}) {
-            require(gguf_ggml_supported(format), "a format is not marked supported");
-            const Matrix gate = make(format, 640, 2560, rng);
-            for (const int tokens : {1, 2, 4, 8, 9}) { check(gate, tokens, rng); }
-            // The down projection: k = 640, a multiple of 32 but not 256 (Q8_0 activations only).
-            if (layout_for(format) == GgmlActLayout::Q8_0) {
-                const Matrix down = make(format, 2560, 640, rng);
-                for (const int tokens : {1, 4, 8}) { check(down, tokens, rng); }
+        for (const GgufCpuBackend backend : {GgufCpuBackend::Avx, GgufCpuBackend::Avx2}) {
+            if (!gguf_ggml_cpu_backend_available(backend)) { continue; }
+            std::cout << "ggml backend: " << gguf_cpu_backend_name(backend) << '\n';
+            // The gate and up projections: k = 2560 (ten 256-value blocks).
+            for (const QType format : {QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS, QType::GGUF_IQ2_S,
+                                       QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_S, QType::GGUF_IQ4_XS,
+                                       QType::GGUF_IQ4_NL, QType::GGUF_Q8_0}) {
+                require(gguf_ggml_supported(format), "a format is not marked supported");
+                const Matrix gate = make(format, 640, 2560, rng);
+                for (const int tokens : {1, 2, 4, 8, 9}) { check(gate, tokens, backend, rng); }
+                // The down projection: k = 640, a multiple of 32 but not 256 (Q8_0 activations only).
+                if (layout_for(format) == GgmlActLayout::Q8_0) {
+                    const Matrix down = make(format, 2560, 640, rng);
+                    for (const int tokens : {1, 4, 8}) { check(down, tokens, backend, rng); }
+                }
             }
         }
         // Uncovered formats refuse instead of silently falling back.

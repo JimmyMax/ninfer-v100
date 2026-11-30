@@ -588,27 +588,10 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 }
 
 // NInfer: direct BF16 -> Q8_0 / Q8_K quantizers for host-expert activations.
-void ggml_quantize_bf16_q8_0(const uint16_t * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+// Single implementation shared by checked (runtime nonfinite/scale guard) and unchecked entry points.
 #if defined(__AVX2__) || defined(__AVX__)
-    GGML_ASSERT(QK8_0 == 32);
-    GGML_ASSERT(k > 0 && k % QK8_0 == 0);
-    const int64_t nb = k / QK8_0;
-    block_q8_0 * GGML_RESTRICT y = vy;
-    for (int64_t i = 0; i < nb; ++i) {
-        const __m256 v0 = ggml_bf16x8_to_fp32_avx(x + i * 32 +  0);
-        const __m256 v1 = ggml_bf16x8_to_fp32_avx(x + i * 32 +  8);
-        const __m256 v2 = ggml_bf16x8_to_fp32_avx(x + i * 32 + 16);
-        const __m256 v3 = ggml_bf16x8_to_fp32_avx(x + i * 32 + 24);
-        ggml_quantize_block_q8_0_avx(v0, v1, v2, v3, &y[i]);
-    }
-#else
-    UNUSED(x); UNUSED(vy); UNUSED(k);
-    GGML_ASSERT(false && "ggml_quantize_bf16_q8_0 requires AVX");
-#endif
-}
-
-int ggml_quantize_bf16_q8_0_checked(const uint16_t * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
-#if defined(__AVX2__) || defined(__AVX__)
+static inline int ggml_quantize_bf16_q8_0_impl(const uint16_t * GGML_RESTRICT x,
+                                               void * GGML_RESTRICT vy, int64_t k, int checked) {
     GGML_ASSERT(QK8_0 == 32);
     GGML_ASSERT(k > 0 && k % QK8_0 == 0);
     const int64_t nb = k / QK8_0;
@@ -624,63 +607,63 @@ int ggml_quantize_bf16_q8_0_checked(const uint16_t * GGML_RESTRICT x, void * GGM
         const __m128i r1 = _mm_loadu_si128((const __m128i *)(xb +  8));
         const __m128i r2 = _mm_loadu_si128((const __m128i *)(xb + 16));
         const __m128i r3 = _mm_loadu_si128((const __m128i *)(xb + 24));
-        const __m128i b0 = _mm_cmpeq_epi16(_mm_and_si128(r0, inf_mask), inf_mask);
-        const __m128i b1 = _mm_cmpeq_epi16(_mm_and_si128(r1, inf_mask), inf_mask);
-        const __m128i b2 = _mm_cmpeq_epi16(_mm_and_si128(r2, inf_mask), inf_mask);
-        const __m128i b3 = _mm_cmpeq_epi16(_mm_and_si128(r3, inf_mask), inf_mask);
-        const __m128i bad = _mm_or_si128(_mm_or_si128(b0, b1), _mm_or_si128(b2, b3));
-        if (!_mm_testz_si128(bad, bad)) { return 1; }
-
+        if (checked) {
+            const __m128i b0 = _mm_cmpeq_epi16(_mm_and_si128(r0, inf_mask), inf_mask);
+            const __m128i b1 = _mm_cmpeq_epi16(_mm_and_si128(r1, inf_mask), inf_mask);
+            const __m128i b2 = _mm_cmpeq_epi16(_mm_and_si128(r2, inf_mask), inf_mask);
+            const __m128i b3 = _mm_cmpeq_epi16(_mm_and_si128(r3, inf_mask), inf_mask);
+            const __m128i bad = _mm_or_si128(_mm_or_si128(b0, b1), _mm_or_si128(b2, b3));
+            if (!_mm_testz_si128(bad, bad)) { return 1; }
+        }
         const __m256 v0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_castsi128_ps(_mm_unpacklo_epi16(zero128, r0))), _mm_castsi128_ps(_mm_unpackhi_epi16(zero128, r0)), 1);
         const __m256 v1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_castsi128_ps(_mm_unpacklo_epi16(zero128, r1))), _mm_castsi128_ps(_mm_unpackhi_epi16(zero128, r1)), 1);
         const __m256 v2 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_castsi128_ps(_mm_unpacklo_epi16(zero128, r2))), _mm_castsi128_ps(_mm_unpackhi_epi16(zero128, r2)), 1);
         const __m256 v3 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_castsi128_ps(_mm_unpacklo_epi16(zero128, r3))), _mm_castsi128_ps(_mm_unpackhi_epi16(zero128, r3)), 1);
-
-        __m256 maxAbs = _mm256_andnot_ps(signBit, v0);
-        maxAbs = _mm256_max_ps(maxAbs, _mm256_andnot_ps(signBit, v1));
-        maxAbs = _mm256_max_ps(maxAbs, _mm256_andnot_ps(signBit, v2));
-        maxAbs = _mm256_max_ps(maxAbs, _mm256_andnot_ps(signBit, v3));
-        __m128 max4 = _mm_max_ps(_mm256_extractf128_ps(maxAbs, 1), _mm256_castps256_ps128(maxAbs));
-        max4 = _mm_max_ps(max4, _mm_movehl_ps(max4, max4));
-        max4 = _mm_max_ss(max4, _mm_movehdup_ps(max4));
-        const float maxScalar = _mm_cvtss_f32(max4);
-        const float d = maxScalar / 127.0f;
-        if (maxScalar > 0.0f) {
-            if (!isfinite(127.0f / maxScalar) || d == 0.0f || !isfinite(1.0f / d) || d > 65504.0f) {
-                return 2;
+        if (checked) {
+            __m256 maxAbs = _mm256_andnot_ps(signBit, v0);
+            maxAbs = _mm256_max_ps(maxAbs, _mm256_andnot_ps(signBit, v1));
+            maxAbs = _mm256_max_ps(maxAbs, _mm256_andnot_ps(signBit, v2));
+            maxAbs = _mm256_max_ps(maxAbs, _mm256_andnot_ps(signBit, v3));
+            __m128 max4 = _mm_max_ps(_mm256_extractf128_ps(maxAbs, 1), _mm256_castps256_ps128(maxAbs));
+            max4 = _mm_max_ps(max4, _mm_movehl_ps(max4, max4));
+            max4 = _mm_max_ss(max4, _mm_movehdup_ps(max4));
+            const float maxScalar = _mm_cvtss_f32(max4);
+            const float d = maxScalar / 127.0f;
+            if (maxScalar > 0.0f) {
+                if (!isfinite(127.0f / maxScalar) || d == 0.0f || !isfinite(1.0f / d) || d > 65504.0f) {
+                    return 2;
+                }
             }
-        }
-        y[i].d = GGML_CPU_FP32_TO_FP16(d);
-        const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
-        const __m256 mul = _mm256_set1_ps(id);
-        const __m256i i0 = ggml_round_away_zero_epi32_avx(_mm256_mul_ps(v0, mul), signBit, half, one);
-        const __m256i i1 = ggml_round_away_zero_epi32_avx(_mm256_mul_ps(v1, mul), signBit, half, one);
-        const __m256i i2 = ggml_round_away_zero_epi32_avx(_mm256_mul_ps(v2, mul), signBit, half, one);
-        const __m256i i3 = ggml_round_away_zero_epi32_avx(_mm256_mul_ps(v3, mul), signBit, half, one);
+            y[i].d = GGML_CPU_FP32_TO_FP16(d);
+            const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+            const __m256 mul = _mm256_set1_ps(id);
+            const __m256i i0 = ggml_round_away_zero_epi32_avx(_mm256_mul_ps(v0, mul), signBit, half, one);
+            const __m256i i1 = ggml_round_away_zero_epi32_avx(_mm256_mul_ps(v1, mul), signBit, half, one);
+            const __m256i i2 = ggml_round_away_zero_epi32_avx(_mm256_mul_ps(v2, mul), signBit, half, one);
+            const __m256i i3 = ggml_round_away_zero_epi32_avx(_mm256_mul_ps(v3, mul), signBit, half, one);
 #if defined(__AVX2__)
-        const __m256i p0 = _mm256_packs_epi32(i0, i1);
-        const __m256i p1 = _mm256_packs_epi32(i2, i3);
-        const __m256i p = _mm256_packs_epi16(p0, p1);
-        const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-        _mm256_storeu_si256((__m256i *)y[i].qs, _mm256_permutevar8x32_epi32(p, perm));
+            const __m256i p0 = _mm256_packs_epi32(i0, i1);
+            const __m256i p1 = _mm256_packs_epi32(i2, i3);
+            const __m256i p = _mm256_packs_epi16(p0, p1);
+            const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+            _mm256_storeu_si256((__m256i *)y[i].qs, _mm256_permutevar8x32_epi32(p, perm));
 #else
-        const __m128i ni0 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extractf128_si256(i0, 1));
-        const __m128i ni1 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extractf128_si256(i1, 1));
-        const __m128i ni2 = _mm_packs_epi32(_mm256_castsi256_si128(i2), _mm256_extractf128_si256(i2, 1));
-        const __m128i ni3 = _mm_packs_epi32(_mm256_castsi256_si128(i3), _mm256_extractf128_si256(i3, 1));
-        _mm_storeu_si128((__m128i *)(y[i].qs +  0), _mm_packs_epi16(ni0, ni1));
-        _mm_storeu_si128((__m128i *)(y[i].qs + 16), _mm_packs_epi16(ni2, ni3));
+            const __m128i ni0 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extractf128_si256(i0, 1));
+            const __m128i ni1 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extractf128_si256(i1, 1));
+            const __m128i ni2 = _mm_packs_epi32(_mm256_castsi256_si128(i2), _mm256_extractf128_si256(i2, 1));
+            const __m128i ni3 = _mm_packs_epi32(_mm256_castsi256_si128(i3), _mm256_extractf128_si256(i3, 1));
+            _mm_storeu_si128((__m128i *)(y[i].qs +  0), _mm_packs_epi16(ni0, ni1));
+            _mm_storeu_si128((__m128i *)(y[i].qs + 16), _mm_packs_epi16(ni2, ni3));
 #endif
+        } else {
+            ggml_quantize_block_q8_0_avx(v0, v1, v2, v3, &y[i]);
+        }
     }
     return 0;
-#else
-    UNUSED(x); UNUSED(vy); UNUSED(k);
-    return 1;
-#endif
 }
 
-int ggml_quantize_bf16_q8_K_checked(const uint16_t * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
-#if defined(__AVX2__) || defined(__AVX__)
+static inline int ggml_quantize_bf16_q8_K_impl(const uint16_t * GGML_RESTRICT x,
+                                               void * GGML_RESTRICT vy, int64_t k, int checked) {
     GGML_ASSERT(k > 0 && k % QK_K == 0);
     const int64_t nb = k / QK_K;
     block_q8_K * GGML_RESTRICT y = vy;
@@ -702,10 +685,12 @@ int ggml_quantize_bf16_q8_K_checked(const uint16_t * GGML_RESTRICT x, void * GGM
             const __m128i r1 = _mm_loadu_si128((const __m128i *)(xb + j +  8));
             const __m128i r2 = _mm_loadu_si128((const __m128i *)(xb + j + 16));
             const __m128i r3 = _mm_loadu_si128((const __m128i *)(xb + j + 24));
-            any_bad = _mm_or_si128(any_bad, _mm_cmpeq_epi16(_mm_and_si128(r0, inf_mask), inf_mask));
-            any_bad = _mm_or_si128(any_bad, _mm_cmpeq_epi16(_mm_and_si128(r1, inf_mask), inf_mask));
-            any_bad = _mm_or_si128(any_bad, _mm_cmpeq_epi16(_mm_and_si128(r2, inf_mask), inf_mask));
-            any_bad = _mm_or_si128(any_bad, _mm_cmpeq_epi16(_mm_and_si128(r3, inf_mask), inf_mask));
+            if (checked) {
+                any_bad = _mm_or_si128(any_bad, _mm_cmpeq_epi16(_mm_and_si128(r0, inf_mask), inf_mask));
+                any_bad = _mm_or_si128(any_bad, _mm_cmpeq_epi16(_mm_and_si128(r1, inf_mask), inf_mask));
+                any_bad = _mm_or_si128(any_bad, _mm_cmpeq_epi16(_mm_and_si128(r2, inf_mask), inf_mask));
+                any_bad = _mm_or_si128(any_bad, _mm_cmpeq_epi16(_mm_and_si128(r3, inf_mask), inf_mask));
+            }
             const __m256 v0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_castsi128_ps(_mm_unpacklo_epi16(zero128, r0))), _mm_castsi128_ps(_mm_unpackhi_epi16(zero128, r0)), 1);
             const __m256 v1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_castsi128_ps(_mm_unpacklo_epi16(zero128, r1))), _mm_castsi128_ps(_mm_unpackhi_epi16(zero128, r1)), 1);
             const __m256 v2 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_castsi128_ps(_mm_unpacklo_epi16(zero128, r2))), _mm_castsi128_ps(_mm_unpackhi_epi16(zero128, r2)), 1);
@@ -715,7 +700,7 @@ int ggml_quantize_bf16_q8_K_checked(const uint16_t * GGML_RESTRICT x, void * GGM
             m2 = _mm256_max_ps(m2, _mm256_andnot_ps(signBit, v2));
             m3 = _mm256_max_ps(m3, _mm256_andnot_ps(signBit, v3));
         }
-        if (!_mm_testz_si128(any_bad, any_bad)) { return 1; }
+        if (checked && !_mm_testz_si128(any_bad, any_bad)) { return 1; }
         const __m256 ma = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
         __m128 max4 = _mm_max_ps(_mm256_extractf128_ps(ma, 1), _mm256_castps256_ps128(ma));
         max4 = _mm_max_ps(max4, _mm_movehl_ps(max4, max4));
@@ -727,8 +712,10 @@ int ggml_quantize_bf16_q8_K_checked(const uint16_t * GGML_RESTRICT x, void * GGM
             memset(y[i].bsums, 0, sizeof(y[i].bsums));
             continue;
         }
-        const float d_chk = amax / 127.0f;
-        if (!isfinite(127.0f / amax) || d_chk == 0.0f || !isfinite(1.0f / d_chk)) { return 2; }
+        if (checked) {
+            const float d_chk = amax / 127.0f;
+            if (!isfinite(127.0f / amax) || d_chk == 0.0f || !isfinite(1.0f / d_chk)) { return 2; }
+        }
         const __m256 amax_v = _mm256_set1_ps(amax);
         float max = amax;
         for (int j = 0; j < QK_K; j += 8) {
@@ -753,6 +740,30 @@ int ggml_quantize_bf16_q8_K_checked(const uint16_t * GGML_RESTRICT x, void * GGM
         }
     }
     return 0;
+}
+#endif
+
+void ggml_quantize_bf16_q8_0(const uint16_t * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+#if defined(__AVX2__) || defined(__AVX__)
+    (void)ggml_quantize_bf16_q8_0_impl(x, vy, k, 0);
+#else
+    UNUSED(x); UNUSED(vy); UNUSED(k);
+    GGML_ASSERT(false && "ggml_quantize_bf16_q8_0 requires AVX");
+#endif
+}
+
+int ggml_quantize_bf16_q8_0_checked(const uint16_t * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+#if defined(__AVX2__) || defined(__AVX__)
+    return ggml_quantize_bf16_q8_0_impl(x, vy, k, 1);
+#else
+    UNUSED(x); UNUSED(vy); UNUSED(k);
+    return 1;
+#endif
+}
+
+int ggml_quantize_bf16_q8_K_checked(const uint16_t * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+#if defined(__AVX2__) || defined(__AVX__)
+    return ggml_quantize_bf16_q8_K_impl(x, vy, k, 1);
 #else
     UNUSED(x); UNUSED(vy); UNUSED(k);
     return 1;
@@ -761,61 +772,7 @@ int ggml_quantize_bf16_q8_K_checked(const uint16_t * GGML_RESTRICT x, void * GGM
 
 void ggml_quantize_bf16_q8_K(const uint16_t * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
 #if defined(__AVX2__) || defined(__AVX__)
-    GGML_ASSERT(k > 0 && k % QK_K == 0);
-    const int64_t nb = k / QK_K;
-    block_q8_K * GGML_RESTRICT y = vy;
-    const __m256 signBit = _mm256_set1_ps(-0.0f);
-    const __m128i ones_u8 = _mm_set1_epi8(1);
-    const __m128i ones_i16 = _mm_set1_epi16(1);
-
-    for (int64_t i = 0; i < nb; ++i) {
-        const uint16_t * xb = x + i * QK_K;
-        __m256 m0 = _mm256_setzero_ps();
-        __m256 m1 = _mm256_setzero_ps();
-        __m256 m2 = _mm256_setzero_ps();
-        __m256 m3 = _mm256_setzero_ps();
-        for (int j = 0; j < QK_K; j += 32) {
-            m0 = _mm256_max_ps(m0, _mm256_andnot_ps(signBit, ggml_bf16x8_to_fp32_avx(xb + j +  0)));
-            m1 = _mm256_max_ps(m1, _mm256_andnot_ps(signBit, ggml_bf16x8_to_fp32_avx(xb + j +  8)));
-            m2 = _mm256_max_ps(m2, _mm256_andnot_ps(signBit, ggml_bf16x8_to_fp32_avx(xb + j + 16)));
-            m3 = _mm256_max_ps(m3, _mm256_andnot_ps(signBit, ggml_bf16x8_to_fp32_avx(xb + j + 24)));
-        }
-        const __m256 ma = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
-        __m128 max4 = _mm_max_ps(_mm256_extractf128_ps(ma, 1), _mm256_castps256_ps128(ma));
-        max4 = _mm_max_ps(max4, _mm_movehl_ps(max4, max4));
-        max4 = _mm_max_ss(max4, _mm_movehdup_ps(max4));
-        const float amax = _mm_cvtss_f32(max4);
-        if (amax == 0.0f) {
-            y[i].d = 0.0f;
-            memset(y[i].qs, 0, QK_K);
-            // On all-zero blocks, unlike quantize_row_q8_K_ref (which returns early and leaves bsums
-            // untouched), zero bsums for deterministic output across uninitialized caller buffers.
-            memset(y[i].bsums, 0, sizeof(y[i].bsums));
-            continue;
-        }
-        const __m256 amax_v = _mm256_set1_ps(amax);
-        float max = amax;
-        for (int j = 0; j < QK_K; j += 8) {
-            const __m256 v = ggml_bf16x8_to_fp32_avx(xb + j);
-            const int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_andnot_ps(signBit, v), amax_v, _CMP_EQ_OQ));
-            if (mask) {
-                float tmp[8];
-                _mm256_storeu_ps(tmp, v);
-                for (int b = 0; b < 8; ++b) {
-                    if (mask & (1 << b)) { max = tmp[b]; break; }
-                }
-                break;
-            }
-        }
-        const float iscale = -127.0f / max;
-        const __m256 v_iscale = _mm256_set1_ps(iscale);
-        y[i].d = 1.0f / iscale;
-        for (int j = 0; j < QK_K / 16; ++j) {
-            const __m256 v0 = ggml_bf16x8_to_fp32_avx(xb + j * 16 + 0);
-            const __m256 v1 = ggml_bf16x8_to_fp32_avx(xb + j * 16 + 8);
-            ggml_store_q8k_16_avx(v0, v1, v_iscale, ones_u8, ones_i16, y[i].qs + j * 16, &y[i].bsums[j]);
-        }
-    }
+    (void)ggml_quantize_bf16_q8_K_impl(x, vy, k, 0);
 #else
     UNUSED(x); UNUSED(vy); UNUSED(k);
     GGML_ASSERT(false && "ggml_quantize_bf16_q8_K requires AVX");

@@ -199,7 +199,17 @@ int main(int argc, char** argv) {
             backend_filter = argv[++a];
         } else if (!arg.empty() && arg[0] != '-') {
             iters = std::max(1, std::stoi(arg));
+        } else {
+            std::cerr << "Unknown argument: " << arg
+                      << "\nUsage: ninfer_gguf_expert_cpu_bench [iters] [--backend all|auto|scalar|avx|avx2|ggml]\n";
+            return 2;
         }
+    }
+    if (backend_filter != "all" && backend_filter != "auto" && backend_filter != "scalar" &&
+        backend_filter != "avx" && backend_filter != "avx2" && backend_filter != "ggml") {
+        std::cerr << "Unknown --backend value: " << backend_filter
+                  << " (expected all|auto|scalar|avx|avx2|ggml)\n";
+        return 2;
     }
     const bool run_scalar = backend_filter == "all" || backend_filter == "scalar";
     const bool run_avx    = backend_filter == "all" || backend_filter == "avx" || backend_filter == "auto";
@@ -321,16 +331,23 @@ int main(int argc, char** argv) {
         gate[i] = normal(rng);
         up[i] = normal(rng);
     }
-    const double ms_sw_scalar = measure_median_ms(
-        [&] { gguf_cpu_swiglu_bf16(gate.data(), up.data(), n_swiglu, out.data(), GgufCpuBackend::Scalar); },
-        10, iters * 10);
-    std::cout << "SwiGLU n=" << n_swiglu << " | scalar=" << ms_sw_scalar << " ms";
+    double ms_sw_scalar = 0.0;
+    if (run_scalar) {
+        ms_sw_scalar = measure_median_ms(
+            [&] { gguf_cpu_swiglu_bf16(gate.data(), up.data(), n_swiglu, out.data(), GgufCpuBackend::Scalar); },
+            10, iters * 10);
+    }
+    std::cout << "SwiGLU n=" << n_swiglu << " |";
+    if (run_scalar) { std::cout << " scalar=" << ms_sw_scalar << " ms"; }
     if (has_avx) {
         const double ms_sw_avx = measure_median_ms(
             [&] { gguf_cpu_swiglu_bf16(gate.data(), up.data(), n_swiglu, out.data(), GgufCpuBackend::Avx); },
             10, iters * 10);
-        std::cout << " avx=" << ms_sw_avx << " ms (" << std::setprecision(2)
-                  << (ms_sw_scalar / ms_sw_avx) << "x)";
+        std::cout << " avx=" << ms_sw_avx << " ms";
+        if (run_scalar) {
+            std::cout << " (" << std::setprecision(2) << (ms_sw_scalar / ms_sw_avx) << "x)"
+                      << std::setprecision(4);
+        }
     }
     std::cout << '\n';
     return 0;

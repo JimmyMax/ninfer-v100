@@ -279,11 +279,11 @@ IEEE-754 single-rounded `fmaf` bit-for-bit in registers via double-precision Two
 round-to-odd. Q2_0, Q8_0, IQ4_NL, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS have CPU products,
 in AVX2 (with FMA and F16C), AVX (with F16C, SSSE3 and SSE4.1) where the CPU lacks AVX2, and in
 portable C++ elsewhere, with the same bits; requesting an AVX or AVX2 backend unsupported by the
-host CPU throws `std::invalid_argument`. For `--expert-cpu-arithmetic ggml`, configure with
-`-DNINFER_GGML_CPU_AVX2=OFF` on AVX-only x86-64 CPUs (which enables hardware F16C store for `q8_K`,
-AVX1 `quantize_row_q8_K`, direct `BF16`->`q8_K`/`q8_0` conversion, and multi-token `*_rows` kernels;
-AVX2+FMA+F16C is the default on x86-64, disallowed on non-x86-64 builds since only x86 kernels are vendored,
-and refused at startup if unsupported).
+host CPU throws `std::invalid_argument`. For `--expert-cpu-arithmetic ggml`, x86-64 builds
+compile both AVX2+FMA+F16C and AVX+F16C+SSSE3+SSE4.1 variants into the same binary and select
+once per process at run time via CPUID (including hardware F16C store for `q8_K`, direct checked
+`BF16`->`q8_K`/`q8_0` conversion, and multi-token `*_rows` kernels on AVX1; disallowed on
+non-x86-64 builds and refused at startup on CPUs lacking AVX+F16C).
 
 #### Multi-socket NUMA placement (`--numa-policy`)
 

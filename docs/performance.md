@@ -134,7 +134,7 @@ HBM. That is the structure's floor, not the card's ceiling.
 The host experts the CPU computes (the `--expert-dma-share` share of a call's missing experts)
 run on the exact q8_1 products (the default, bit for bit with the GPU, dispatched to AVX2+FMA+F16C
 or AVX+F16C+SSSE3+SSE4.1 where available) or on ggml-cpu's vecdot kernels (`--expert-cpu-arithmetic ggml`,
-compiled for AVX2+FMA+F16C by default or AVX+F16C+SSSE3+SSE4.1 when configured with `-DNINFER_GGML_CPU_AVX2=OFF`),
+compiled into one binary for both AVX2+FMA+F16C and AVX+F16C+SSSE3+SSE4.1 and dispatched at run time),
 which quantize the activation to q8_K for the i-quant gate/up and to q8_0 for the IQ4_NL and Q8_0
 down; a projection ggml-cpu does not cover (GSQ-RCO's Q2_0) keeps the exact products, so both modes
 run the same artifact.
@@ -169,7 +169,7 @@ so the round ends up waiting on the CPU. **The all-GPU miss path (`--expert-dma-
 fastest configuration on this host.**
 
 On an AVX-only Xeon E5-2650 v2 host (8 physical cores / 16 threads, AVX 1.0 + F16C + SSSE3 + SSE4.1,
-without AVX2/FMA) with `NINFER_GGML_CPU_AVX2=OFF` (using the persistent worker pool in
+without AVX2/FMA) with the AVX1 ggml route (using the persistent worker pool in
 `ninfer_gguf_expert_cpu_bench`), the exact q8_1 (`Avx`) and `ggml` kernels measured on
 `640x2560` projections (`iters=15`):
 

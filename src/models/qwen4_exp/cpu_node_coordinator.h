@@ -94,6 +94,10 @@ public:
         const std::uint64_t generation = (ticket_.load(std::memory_order_relaxed) >> 32) + 1;
         done_.store(0, std::memory_order_relaxed);
         // A worker claims only when the ticket's generation matches this one.
+        // Ordering invariant (no lost wakeup): a sleeping worker increments `sleepers_` with
+        // acq_rel under `mutex_` BEFORE re-checking `ticket_` in `wake_.wait(...)`. Therefore, if
+        // the caller observes `sleepers_ == 0` here, every worker is either spinning on `ticket_`
+        // or will observe the new `ticket_` under `mutex_` before parking.
         size_.store(generation << 32 | count, std::memory_order_release);
         if (spinning_.load(std::memory_order_acquire) &&
             sleepers_.load(std::memory_order_acquire) == 0) {
